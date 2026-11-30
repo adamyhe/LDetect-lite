@@ -1,0 +1,145 @@
+# DP splitter genome-wide comparison — log (2026-11-22 to 2026-11-24)
+
+Raw log behind
+[`notes/findings/dp-splitter-genome-comparison.md`](../findings/dp-splitter-genome-comparison.md).
+
+- **Scripts** (out of tree, `/home2/ayh8/ldetect-bench/`):
+  `dp_probe_chr21.{sh,py}`, `dp_cost_check.{sh,py}`, `dp_genome_compare.py`
+  (`chrom` / `summarize` modes), `dp_genome_eur.sh` (pipeline + DP job;
+  `CHROMS`, `DP_JOBS`, `SNAKEFILE_REF` env), `dp_metric_verify.{sh,py}`.
+- **Raw results**: `results-dp-probe-4144157/`, `results-dp-smoke-4144205/`,
+  `results-dp-genome-4144223/`, `results-dp-verify-4144261/`,
+  `results-dp-genome-4144262/`, and the merged
+  `results-dp-genome-combined/` (`SOURCES.txt` says which run each chromosome
+  came from).
+- **Refs**: 9af9fbb (`dp-ld-splitter` after the rebase onto v0.5.3 and the
+  `--all-breakpoint-subsets` fix) for 4144205/4144223; c8116fc for
+  4144261/4144262 (same library code, plus the runtime-benchmark download
+  check), with `examples/ldetect_original/Snakefile` from
+  `snakefile-download-check` 2a6b6d4 (PR #25).
+- **Nodes**: AMD EPYC 7763 (cbsubscb16) for the genome jobs, cbsubscb18 for
+  the probe and verification. Shared nodes, so timings are indicative only.
+
+## Jobs
+
+| Job | What | Outcome |
+|---|---|---|
+| 4143040 | Build the toy chr2 integration fixture | ok; 13/13 integration tests pass |
+| 4144157 | chr21 feasibility probe: n_meta per candidate width, `find-minima --subset fourier_ls --subset dp` | ok (table below) |
+| 4144165 | chr21 scale check | DP on fourier_ls's cuts = metric.sum to 1.4e-15 |
+| 4144205 | `dp_genome_compare.py chrom` smoke test, chr21 | ok |
+| 4144222 | Genome job | failed at once: `--config workers=4` swallowed the snakemake targets (they must come before `--config`) |
+| 4144223 | Genome job, all 22, `DP_JOBS=3` | chr21 VCF download corrupt (`bgzf_uncompress: invalid distance too far back`; `wget -q` exits 0) → motivated PR #25. chr2 and chr6 DP OOM-killed: 663 GB total with chr1/chr3 alongside, 640 GB allocated. 19 chromosomes done. 4 h 59 m |
+| 4144261 | chr21 independent rescoring with `metric_from_files` + per-boundary decomposition | all three costs match to every printed digit |
+| 4144262 | Rerun chr11, 6, 2, 14, 22, 21, `DP_JOBS=1`, with decomposition and crossing-r² diagnostics | ok, 2 h 50 m (pipeline 1 h 35 m, DP 1 h 14 m) |
+
+The 4144223 working tree, including the 337 GB covariance cache, was on node
+`/workdir` and removed at job end, which is why 4144262 rebuilt the caches.
+
+## chr21 probe (4144157)
+
+| Candidate width | n_meta | DP cost at K=24 |
+|---:|---:|---:|
+| 25 | 2,167 | 0.031 |
+| 50 | 1,220 | 0.081 |
+| 100 | 751 | 0.319 |
+| 200 | 459 | 4.08 |
+| 400 | 252 | 20.5 |
+
+fourier_ls: 1.434. Peak RSS ~26 GB at every width (181.6M pairs): the
+covariance load, not the dense matrices, sets memory.
+
+## Per-chromosome (merged)
+
+Costs at fourier_ls's K. `near` = DP boundaries within 100 kb of a
+fourier_ls boundary.
+
+| chr | K | fourier_ls | unconstrained | min5000 | near (unc / min) |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 133 | 35,900 | 0.572 | 2.13 | 15 / 25 |
+| 2 | 144 | 17,707 | 0.725 | 2.61 | 41 / 46 |
+| 3 | 122 | 88,501 | 0.510 | 2.29 | 28 / 29 |
+| 4 | 122 | 92,334 | 0.996 | 2.99 | 23 / 32 |
+| 5 | 110 | 28,813 | 0.536 | 1.73 | 24 / 31 |
+| 6 | 112 | 85,994 | 0.515 | 3.62 | 29 / 25 |
+| 7 | 99 | 75,843 | 0.587 | 2.74 | 20 / 20 |
+| 8 | 94 | 57,063 | 0.595 | 1.84 | 22 / 25 |
+| 9 | 74 | 62,526 | 0.264 | 0.897 | 22 / 18 |
+| 10 | 85 | 3,807 | 0.226 | 0.859 | 17 / 17 |
+| 11 | 84 | 388,461 | 0.371 | 1.41 | 13 / 16 |
+| 12 | 82 | 33,224 | 0.330 | 1.04 | 17 / 19 |
+| 13 | 62 | 27,116 | 0.126 | 0.802 | 18 / 17 |
+| 14 | 56 | 12.6 | 0.257 | 0.856 | 11 / 18 |
+| 15 | 50 | 4,055 | 0.0916 | 0.404 | 7 / 15 |
+| 16 | 54 | 2,260 | 0.192 | 0.699 | 5 / 10 |
+| 17 | 47 | 11,046 | 0.147 | 0.370 | 10 / 11 |
+| 18 | 48 | 6,577 | 0.122 | 0.347 | 9 / 13 |
+| 19 | 39 | 17,766 | 0.201 | 0.674 | 8 / 9 |
+| 20 | 38 | 22,176 | 0.0525 | 0.173 | 6 / 10 |
+| 21 | 24 | 1.43 | 0.0315 | 0.110 | 6 / 5 |
+| 22 | 24 | 503 | 0.0365 | 0.152 | 2 / 5 |
+
+## Runtime and memory
+
+`pairs` = deduplicated covariance pairs; `load` = `load_chromosome_covariance`;
+arm times are one `optimal_partitions` call at max_k 500. fourier_ls run =
+the whole `ldetect run` (Steps 1–5, `--workers 4`) from snakemake's benchmark
+file.
+
+| chr | pairs (M) | loci | n_cand | load s | unc s | min5000 s | DP peak GiB | fourier_ls run GB / s |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1,422 | 1,325,744 | 12,267 | 807 | 361 | 371 | 203 | 4.1 / 326 |
+| 2 | 1,737 | 1,434,119 | 12,984 | 583 | 289 | 314 | 256 | 4.5 / 407 |
+| 3 | 1,605 | 1,215,567 | 11,011 | 886 | 386 | 308 | 245 | 5.9 / 595 |
+| 4 | 1,539 | 1,218,448 | 10,522 | 835 | 338 | 337 | 228 | 3.7 / 544 |
+| 5 | 1,449 | 1,098,310 | 9,947 | 679 | 317 | 414 | 221 | 7.3 / 587 |
+| 6 | 1,765 | 1,112,536 | 9,941 | 582 | 225 | 237 | 271 | 9.2 / 509 |
+| 7 | 1,207 | 985,433 | 9,058 | 739 | 261 | 267 | 181 | 6.3 / 371 |
+| 8 | 1,267 | 938,625 | 8,493 | 765 | 254 | 237 | 196 | 8.9 / 447 |
+| 9 | 761 | 732,158 | 6,882 | 338 | 160 | 101 | 110 | 4.3 / 190 |
+| 10 | 1,007 | 845,020 | 7,603 | 465 | 122 | 236 | 152 | 7.7 / 303 |
+| 11 | 1,585 | 834,601 | 7,777 | 558 | 207 | 208 | 316 | 39.8 / 553 |
+| 12 | 981 | 812,859 | 7,517 | 417 | 209 | 169 | 153 | 8.6 / 319 |
+| 13 | 684 | 610,560 | 5,493 | 319 | 144 | 131 | 100 | 2.8 / 177 |
+| 14 | 631 | 559,359 | 5,212 | 147 | 74 | 73 | 91 | 3.0 / 188 |
+| 15 | 495 | 491,436 | 4,726 | 272 | 61 | 61 | 72 | 3.4 / 130 |
+| 16 | 499 | 530,689 | 5,170 | 269 | 63 | 64 | 74 | 3.9 / 168 |
+| 17 | 405 | 468,563 | 4,517 | 96 | 48 | 49 | 58 | 2.5 / 101 |
+| 18 | 434 | 478,916 | 4,429 | 113 | 51 | 51 | 62 | 2.3 / 113 |
+| 19 | 398 | 385,735 | 3,778 | 115 | 46 | 47 | 60 | 2.5 / 144 |
+| 20 | 323 | 375,395 | 3,533 | 84 | 35 | 36 | 47 | 3.3 / 86 |
+| 21 | 182 | 233,283 | 2,166 | 38 | 17 | 17 | 26 | 2.0 / 47 |
+| 22 | 205 | 231,082 | 2,304 | 47 | 20 | 20 | 30 | 3.2 / 62 |
+
+chr2/6/11/14/21/22 rows are from 4144262, the rest from 4144223. The 4144223
+chr11/14/22 costs and cut positions were identical, so only peak RSS and
+timings differ slightly between runs.
+
+## Decomposition (4144262)
+
+| chr | fourier_ls cost | top-5 share | crossing pairs r² > 0.5 | max crossing r² | DP max crossing r² (unc / min5000) |
+|---:|---:|---:|---:|---:|---:|
+| 11 | 388,461 | 1.00 | 55,184 | 0.9989 | 0.0092 / 0.056 |
+| 6 | 85,994 | 0.72 | 17,396 | 0.9982 | 0.0085 / 0.096 |
+| 2 | 17,707 | 0.72 | 6,413 | 0.9976 | 0.0117 / 0.031 |
+| 22 | 503 | 1.00 | 24 | 0.94 | 0.0031 / 0.016 |
+| 14 | 12.6 | 0.62 | 0 | 0.33 | 0.0076 / 0.041 |
+| 21 | 1.43 | 0.83 | 0 | 0.18 | 0.0029 / 0.011 |
+
+Costliest fourier_ls boundaries: chr11 54,695,473 (149k), 55,088,015 (118k),
+49,867,055 (107k); chr6 61,880,512 (27.9k), 28,917,608 (13.3k), 29,737,971
+(7.9k); chr2 128,034,347 (4.2k), 125,840,921 (3.9k); chr22 40,545,797 (499 of
+503). No covariance pair on any of the six has r² > 1 (max 0.9993).
+
+The `worst_boundary_top_pairs` r² values in the 4144262 JSONs are wrong
+(`_top_pairs` read `w[q]` instead of `w[idx[q]]`); the pair positions are
+right. Fixed in `dp_genome_compare.py` afterwards and checked against brute
+force. The per-boundary maxima and counts above come from `_decompose`, which
+was correct.
+
+## Harness notes
+
+- `dp_genome_compare.py summarize` first printed ratios with `.3f`, so every
+  ratio showed as 0.000; now `.3g` plus per-chromosome median and max.
+- In snakemake targets, the breakpoint JSON is not a declared output of
+  `run_ldetect`; per-chromosome runs target `results/EUR/{c}/{c}-ld-blocks.bed`.

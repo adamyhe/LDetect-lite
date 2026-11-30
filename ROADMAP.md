@@ -22,9 +22,14 @@ so memory and compute stay bounded on whole chromosomes.
   branch. It describes running the DP directly on the sparse
   shrinkage-correlation pairs in the compact covariance cache, with interval
   scores generated during the sweep instead of stored.
-- To merge: the branch forked from v0.5.1, so it needs rebasing onto the
-  v0.5.3 Step 2/Step 4 changes (`pipeline.py` and `cmd_run.py` both changed),
-  then a genome-scale run comparing DP blocks with `fourier_ls`.
+- Rebased onto v0.5.3 and compared with `fourier_ls` on all 22 EUR
+  autosomes (`notes/findings/dp-splitter-genome-comparison.md`): at
+  fourier_ls's block count the DP's cost is ~1e-5 of fourier_ls's, verified
+  independently, but its blocks are far less even.
+- Blocking the merge: memory. The DP loads the whole chromosome's covariance
+  (26-316 GiB per chromosome, vs 2-10 GB for fourier_ls's whole
+  `ldetect run`). To do: stream the n_meta x n_meta weight matrix from the
+  partitions (expected < 10 GB), then a max-block-size arm on the same run.
 
 ### Whole-genome runtime benchmark (`dp-ld-splitter` branch)
 

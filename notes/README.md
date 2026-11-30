@@ -7,6 +7,7 @@ Internal working notes — not the polished public documentation (that's `README
   - `ldetect-example-benchmarks.md` — current command-level benchmark and exactness summary for the original LDetect chr2 toy example, with links to generated figures.
   - `macdonald2022-reproduction.md` — status of reproducing MacDonald et al. (2022)'s GRCh38 LD blocks (deCODE map interpolation bug + fix, pyrho reproduction mechanisms).
   - `bitpacked-ld-kernel.md` — current status of the bitpacked default backend, validation evidence, performance summary, and follow-up optimization guidance.
+  - `dp-splitter-genome-comparison.md` — DP splitter (`dp-ld-splitter`) vs `fourier_ls` on all 22 EUR autosomes: cost, block sizes, boundary agreement, why a few `fourier_ls` boundaries (centromeres, MHC) dominate its cost, verification, and the memory problem blocking the merge.
   - `step2-covariance-profiling.md` — where Step 2 time goes on real data (EUR chr21), the two shipped fixes (sort-free unique, decode-time packing), the GT-only BCF recommendation, what was ruled out (faster popcount, pair skipping, whole-chromosome packed cache), and worker-scaling/Slurm `-c` guidance.
 - **`logs/`** — raw, dated, first-person investigation logs kept for provenance and audit. Not meant to be read end-to-end; each findings doc above links to the relevant log(s) for full detail.
   - `implementation-plan.md` — original architecture/porting plan (historical).
@@ -21,6 +22,7 @@ Internal working notes — not the polished public documentation (that's `README
   - `step2-covariance-profiling-2026-11.md` — dated log behind `findings/step2-covariance-profiling.md`: job-by-job measurements, A/B runs, cache prototype, scaling.
   - `step4-profiling-2026-11.md` — Step 4 phase timings and cProfile on EUR chr21, the crossing-first metric A/B (optimizations #21), remaining local-search/filter costs, and the node-scratch-wipe incident.
   - `benchmark-figures-bcf-2026-11.md` — `.vcf.gz` vs GT-only BCF on the same node: toy chr2 covariance, EUR chr21 serialized runs with whole-process-tree memory sampling, the main workflow on BCF, and two harness bugs found along the way (concurrent Snakemake runs, `--forcerun` swallowing the target).
+  - `dp-splitter-genome-comparison-2026-11.md` — job-by-job log behind `findings/dp-splitter-genome-comparison.md`: probe, scale check, the two genome runs (chr21 corrupt download, chr2/chr6 OOM), independent rescoring, per-chromosome cost/runtime/memory and decomposition tables.
   - `benchmark-figures-0.5.3-2026-11.md` — v0.5.3 re-measurement of the original-LDetect vs ldetect-lite figures (toy chr2 + full EUR chr21) on an exclusive AMD EPYC 7702 node, with a shared-node comparison run, protocol notes and the chr21 legacy-downstream 2-boundary difference.
 
 The performance-optimization counterpart to this directory, `docs/optimizations.md`, lives outside `notes/` because it's human-facing reference documentation, not an internal working note.
