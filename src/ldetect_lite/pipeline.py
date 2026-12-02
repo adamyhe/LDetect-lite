@@ -17,13 +17,16 @@ from ldetect_lite._util.binary_search import find_ge_ind, find_le_ind
 from ldetect_lite._util.covariance_array import (
     ChromosomeCovariance,
     LocalSearchPartition,
-    load_chromosome_covariance,
     load_covariance_arrays,  # noqa: F401 - kept for monkeypatch compatibility
     metric_from_arrays,
 )
 from ldetect_lite._util.logging import log_msg
 from ldetect_lite._util.memory import log_memory_checkpoint, max_rss_mib
-from ldetect_lite.dp_split import generate_filter_candidates, optimal_partitions
+from ldetect_lite.dp_split import (
+    generate_filter_candidates,
+    optimal_partitions,
+    optimal_partitions_from_files,
+)
 from ldetect_lite.filters import (
     apply_filter_get_minima_serial,
     apply_filter_get_minima_threaded,
@@ -417,19 +420,8 @@ def find_breakpoints(
     if needs_dp:
         log_msg("Computing DP-optimal breakpoints")
         log_memory_checkpoint("dp_split_start")
-        dp_cov = (
-            covariance_cache
-            if covariance_cache is not None and covariance_cache.i_pos.size > 0
-            else load_chromosome_covariance(
-                chr_name,
-                store,
-                get_final_partitions(store, chr_name, snp_first, snp_last),
-                snp_first,
-                snp_last,
-            )
-        )
         if dp_candidate_mode == "all":
-            dp_candidates: list[int] = [int(x) for x in dp_cov.loci]
+            dp_candidates: list[int] | None = None
         elif dp_candidate_mode == "filter":
             dp_candidates = generate_filter_candidates(
                 np_array, np_array_x, dp_candidate_width, filter_window
@@ -439,19 +431,42 @@ def find_breakpoints(
         dp_max_size_eff = (
             dp_max_size if dp_max_size is not None else (snp_last - snp_first + 1)
         )
-        dp_solutions = optimal_partitions(
-            dp_cov,
-            snp_first,
-            snp_last,
-            dp_candidates,
-            min_size=dp_min_size,
-            max_size=dp_max_size_eff,
-            max_k=dp_max_k,
-            thr_r2=dp_thr_r2,
-            max_r2=dp_max_r2,
-            min_size_bp=dp_min_size_bp,
-            max_size_bp=dp_max_size_bp,
-        )
+        if covariance_cache is not None and covariance_cache.i_pos.size > 0:
+            # Already in memory for the other subsets: reuse it.
+            dp_solutions = optimal_partitions(
+                covariance_cache,
+                snp_first,
+                snp_last,
+                [int(x) for x in covariance_cache.loci]
+                if dp_candidates is None
+                else dp_candidates,
+                min_size=dp_min_size,
+                max_size=dp_max_size_eff,
+                max_k=dp_max_k,
+                thr_r2=dp_thr_r2,
+                max_r2=dp_max_r2,
+                min_size_bp=dp_min_size_bp,
+                max_size_bp=dp_max_size_bp,
+            )
+        else:
+            # Stream the partitions into the DP's weight matrix instead of
+            # loading every pair (bitwise-identical result, a fraction of
+            # the memory; see optimal_partitions_from_files).
+            dp_solutions = optimal_partitions_from_files(
+                chr_name,
+                store,
+                get_final_partitions(store, chr_name, snp_first, snp_last),
+                snp_first,
+                snp_last,
+                dp_candidates,
+                min_size=dp_min_size,
+                max_size=dp_max_size_eff,
+                max_k=dp_max_k,
+                thr_r2=dp_thr_r2,
+                max_r2=dp_max_r2,
+                min_size_bp=dp_min_size_bp,
+                max_size_bp=dp_max_size_bp,
+            )
         dp_result = {
             "candidate_mode": dp_candidate_mode,
             "min_size": dp_min_size,

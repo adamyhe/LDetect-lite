@@ -29,15 +29,21 @@ the ``fourier``/``uniform`` reproduction-testing story.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
 import numpy as np
 from numba import njit
 
-from ldetect_lite._util.covariance_array import ChromosomeCovariance
+from ldetect_lite._util.covariance_array import (
+    ChromosomeCovariance,
+    iter_owned_pair_chunks,
+    read_owned_index,
+)
+from ldetect_lite._util.logging import log_debug
 from ldetect_lite.filters import apply_filter_serial, get_minima_loc
+from ldetect_lite.io.partitions import CovarianceStore
 
 # Imported bare, like every other hard dependency in this codebase (numpy,
 # h5py, ...) -- unlike filters.py's numba usage, this DP recurrence has no
@@ -93,28 +99,6 @@ def _block_starts(cuts: np.ndarray) -> np.ndarray:
     starts[0] = 0
     starts[1:] = cuts[:-1] + 1
     return starts
-
-
-def _build_weight_matrix(
-    i_idx: np.ndarray, j_idx: np.ndarray, r2: np.ndarray, cuts: np.ndarray
-) -> np.ndarray:
-    """Aggregate pair weights into an (n_meta x n_meta) upper-triangular matrix.
-
-    Pairs whose two endpoints fall in the same meta-node are dropped: no
-    candidate cut point separates them, so they never contribute to any
-    partition's cost and can be ignored entirely.
-    """
-    n_meta = cuts.shape[0]
-    t1 = np.searchsorted(cuts, i_idx, side="left")
-    t2 = np.searchsorted(cuts, j_idx, side="left")
-    cross = t1 != t2
-    W = np.zeros((n_meta, n_meta), dtype=np.float64)
-    if not np.any(cross):
-        return W
-    a = np.minimum(t1[cross], t2[cross])
-    b = np.maximum(t1[cross], t2[cross])
-    np.add.at(W, (a, b), r2[cross])
-    return W
 
 
 def _suffix_matrix(W: np.ndarray) -> np.ndarray:
@@ -299,6 +283,164 @@ def optimal_partitions(
         One :class:`DPPartition` per achievable K (some K may have no
         feasible solution given the size constraints and are omitted).
     """
+    _validate_args(min_size, max_size, max_k, min_size_bp, max_size_bp)
+
+    loci_mask = (cov.loci >= region_start) & (cov.loci <= region_end)
+    loci = cov.loci[loci_mask]
+    if loci.size == 0:
+        raise ValueError(f"No covariance loci within [{region_start}, {region_end}]")
+
+    pair_mask = (
+        (cov.i_pos >= region_start)
+        & (cov.i_pos <= region_end)
+        & (cov.j_pos >= region_start)
+        & (cov.j_pos <= region_end)
+    )
+    i_pos = cov.i_pos[pair_mask]
+    j_pos = cov.j_pos[pair_mask]
+    r2 = cov.r2[pair_mask]
+    if thr_r2 > 0.0:
+        keep = r2 >= thr_r2
+        i_pos, j_pos, r2 = i_pos[keep], j_pos[keep], r2[keep]
+
+    high = r2 > max_r2 if max_r2 < 1.0 else None
+    cuts = _cut_indices(
+        loci,
+        candidate_loci,
+        region_start,
+        region_end,
+        None if high is None else (i_pos[high], j_pos[high], r2[high]),
+        max_r2,
+    )
+    # Meta-node of each pair endpoint, looked up by position: equivalent to
+    # searchsorted(cuts, searchsorted(loci, pos)) for pos in loci.
+    W = np.zeros((cuts.shape[0], cuts.shape[0]), dtype=np.float64)
+    _add_pairs_to_weights(W, loci[cuts], i_pos, j_pos, r2)
+    L = _suffix_matrix(W)
+    del W
+    return _solve(
+        L, cuts, loci, min_size, max_size, max_k, min_size_bp, max_size_bp
+    )
+
+
+def optimal_partitions_from_files(
+    name: str,
+    store: CovarianceStore,
+    partitions: list[tuple[int, int]],
+    region_start: int,
+    region_end: int,
+    candidate_loci: Sequence[int] | None,
+    min_size: int,
+    max_size: int,
+    max_k: int,
+    thr_r2: float = 0.0,
+    max_r2: float = 1.0,
+    min_size_bp: int | None = None,
+    max_size_bp: int | None = None,
+) -> list[DPPartition]:
+    """:func:`optimal_partitions` streamed from the covariance partitions.
+
+    Never materializes the chromosome's pairs: one index-only pass reads loci
+    and diagonals, then each partition's owned rows are normalized and added
+    straight into the ``n_meta x n_meta`` weight matrix. Peak memory is one
+    row chunk plus the dense DP matrices (~2 * n_meta^2 float64), instead of
+    every pair (~150-215 bytes each through
+    :func:`~ldetect_lite._util.covariance_array.load_chromosome_covariance`).
+
+    Results are bitwise identical to ``optimal_partitions(
+    load_chromosome_covariance(name, store, partitions, region_start,
+    region_end), region_start, region_end, ...)``: the pairs, their r2 values
+    and the order they are accumulated in are the same.
+
+    Args:
+        name, store, partitions: The chromosome's covariance partitions, as
+            for :func:`~ldetect_lite._util.covariance_array.load_chromosome_covariance`.
+        region_start, region_end: First/last SNP position in scope (the
+            covariance load range).
+        candidate_loci: As for :func:`optimal_partitions`; ``None`` allows a
+            cut at every locus.
+        Other arguments: as for :func:`optimal_partitions`.
+    """
+    _validate_args(min_size, max_size, max_k, min_size_bp, max_size_bp)
+    index = read_owned_index(name, store, partitions, region_start, region_end)
+    if index.loci.size == 0:
+        raise ValueError(f"No covariance loci within [{region_start}, {region_end}]")
+
+    def pairs() -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+        for chunk in iter_owned_pair_chunks(
+            name, store, partitions, region_start, region_end,
+            index.diag_pos, index.diag_val,
+        ):
+            i_pos, j_pos, r2 = chunk.i_pos, chunk.j_pos, chunk.r2
+            if thr_r2 > 0.0:
+                keep = r2 >= thr_r2
+                i_pos, j_pos, r2 = i_pos[keep], j_pos[keep], r2[keep]
+            yield chunk.loci, i_pos, j_pos, r2
+
+    def candidates(loci: np.ndarray) -> Sequence[int] | np.ndarray:
+        return loci if candidate_loci is None else candidate_loci
+
+    high: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+    if max_r2 < 1.0:
+        # The max_r2 constraint removes candidates, so it has to be known
+        # before the weight matrix's meta-nodes are fixed: one extra pass
+        # collects the (rare) strong pairs and the exact loci.
+        loci_chunks: list[np.ndarray] = []
+        hi_i: list[np.ndarray] = []
+        hi_j: list[np.ndarray] = []
+        hi_r2: list[np.ndarray] = []
+        for chunk_loci, i_pos, j_pos, r2 in pairs():
+            loci_chunks.append(chunk_loci)
+            strong = r2 > max_r2
+            hi_i.append(i_pos[strong])
+            hi_j.append(j_pos[strong])
+            hi_r2.append(r2[strong])
+        loci = np.unique(np.concatenate(loci_chunks))
+        high = (np.concatenate(hi_i), np.concatenate(hi_j), np.concatenate(hi_r2))
+    else:
+        # Index loci are the row loci in practice (every locus has its own
+        # diagonal row); the exact set comes out of the weight pass and is
+        # checked below.
+        loci = index.loci
+
+    cuts = _cut_indices(
+        loci, candidates(loci), region_start, region_end, high, max_r2
+    )
+    cut_pos = loci[cuts]
+    while True:
+        W = np.zeros((cut_pos.size, cut_pos.size), dtype=np.float64)
+        loci_chunks = []
+        for chunk_loci, i_pos, j_pos, r2 in pairs():
+            loci_chunks.append(chunk_loci)
+            _add_pairs_to_weights(W, cut_pos, i_pos, j_pos, r2)
+        exact = np.unique(np.concatenate(loci_chunks))
+        exact = exact[(exact >= region_start) & (exact <= region_end)]
+        if high is not None or np.array_equal(exact, loci):
+            break
+        # W depends only on the cut positions, so it is still valid if the
+        # exact loci give the same cuts; only a changed cut set needs a redo.
+        loci = exact
+        cuts = _cut_indices(
+            loci, candidates(loci), region_start, region_end, high, max_r2
+        )
+        if np.array_equal(loci[cuts], cut_pos):
+            break
+        log_debug("dp: row loci changed the cut set; re-accumulating weights")
+        cut_pos = loci[cuts]
+    L = _suffix_matrix(W)
+    del W
+    return _solve(
+        L, cuts, loci, min_size, max_size, max_k, min_size_bp, max_size_bp
+    )
+
+
+def _validate_args(
+    min_size: int,
+    max_size: int,
+    max_k: int,
+    min_size_bp: int | None,
+    max_size_bp: int | None,
+) -> None:
     if min_size < 1:
         raise ValueError("min_size must be >= 1")
     if max_size < min_size:
@@ -314,28 +456,20 @@ def optimal_partitions(
     ):
         raise ValueError("max_size_bp must be >= min_size_bp")
 
-    loci_mask = (cov.loci >= region_start) & (cov.loci <= region_end)
-    loci = cov.loci[loci_mask]
-    if loci.size == 0:
-        raise ValueError(f"No covariance loci within [{region_start}, {region_end}]")
-    region_end_idx = loci.size - 1
 
-    pair_mask = (
-        (cov.i_pos >= region_start)
-        & (cov.i_pos <= region_end)
-        & (cov.j_pos >= region_start)
-        & (cov.j_pos <= region_end)
-    )
-    i_pos = cov.i_pos[pair_mask]
-    j_pos = cov.j_pos[pair_mask]
-    r2 = cov.r2[pair_mask]
-    if thr_r2 > 0.0:
-        keep = r2 >= thr_r2
-        i_pos, j_pos, r2 = i_pos[keep], j_pos[keep], r2[keep]
+def _cut_indices(
+    loci: np.ndarray,
+    candidate_loci: Sequence[int] | np.ndarray,
+    region_start: int,
+    region_end: int,
+    high: tuple[np.ndarray, np.ndarray, np.ndarray] | None,
+    max_r2: float,
+) -> np.ndarray:
+    """Meta-node end indices into `loci`: valid candidates plus the last locus.
 
-    i_idx = np.searchsorted(loci, i_pos)
-    j_idx = np.searchsorted(loci, j_pos)
-
+    `high` holds the pairs with r2 > `max_r2` (positions and r2), or None
+    when the constraint is off.
+    """
     cand_arr = np.array(sorted({int(c) for c in candidate_loci}), dtype=np.int64)
     cand_arr = cand_arr[(cand_arr > region_start) & (cand_arr < region_end)]
     candidate_idx = np.searchsorted(loci, cand_arr)
@@ -344,12 +478,52 @@ def optimal_partitions(
     matches[in_bounds] = loci[candidate_idx[in_bounds]] == cand_arr[in_bounds]
     candidate_idx = np.unique(candidate_idx[matches])
 
-    if max_r2 < 1.0 and candidate_idx.size:
+    if high is not None and candidate_idx.size:
+        hi_i, hi_j, hi_r2 = high
         candidate_idx = _apply_max_r2_constraint(
-            candidate_idx, i_idx, j_idx, r2, max_r2
+            candidate_idx,
+            np.searchsorted(loci, hi_i),
+            np.searchsorted(loci, hi_j),
+            hi_r2,
+            max_r2,
         )
+    return np.unique(np.concatenate([candidate_idx, [loci.size - 1]]))
 
-    cuts = np.unique(np.concatenate([candidate_idx, [region_end_idx]]))
+
+def _add_pairs_to_weights(
+    W: np.ndarray,
+    cut_pos: np.ndarray,
+    i_pos: np.ndarray,
+    j_pos: np.ndarray,
+    r2: np.ndarray,
+) -> None:
+    """Add pair weights into the upper-triangular meta-node matrix `W`.
+
+    Pairs whose endpoints share a meta-node are dropped: no candidate cut
+    separates them, so they never contribute to any partition's cost.
+    `np.add.at` accumulates sequentially in input order, so feeding the pairs
+    in chunks gives exactly the same sums as one call.
+    """
+    t1 = np.searchsorted(cut_pos, i_pos, side="left")
+    t2 = np.searchsorted(cut_pos, j_pos, side="left")
+    cross = t1 != t2
+    if not np.any(cross):
+        return
+    a = np.minimum(t1[cross], t2[cross])
+    b = np.maximum(t1[cross], t2[cross])
+    np.add.at(W, (a, b), r2[cross])
+
+
+def _solve(
+    L: np.ndarray,
+    cuts: np.ndarray,
+    loci: np.ndarray,
+    min_size: int,
+    max_size: int,
+    max_k: int,
+    min_size_bp: int | None,
+    max_size_bp: int | None,
+) -> list[DPPartition]:
     starts = _block_starts(cuts)
     n_meta = cuts.shape[0]
     max_k_eff = min(max_k, n_meta)
@@ -359,8 +533,6 @@ def optimal_partitions(
     min_size_bp_eff = 0 if min_size_bp is None else min_size_bp
     max_size_bp_eff = _NO_BP_LIMIT if max_size_bp is None else max_size_bp
 
-    W = _build_weight_matrix(i_idx, j_idx, r2, cuts)
-    L = _suffix_matrix(W)
     E = _compute_E(
         L, starts, cuts, min_size, max_size,
         start_bp, end_bp, min_size_bp_eff, max_size_bp_eff,

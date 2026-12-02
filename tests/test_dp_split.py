@@ -243,3 +243,175 @@ def test_generate_filter_candidates_finds_valleys() -> None:
 
     assert 50 in candidates
     assert 150 in candidates
+
+
+# ---------------------------------------------------------------------------
+# Streaming from covariance partitions (optimal_partitions_from_files)
+# ---------------------------------------------------------------------------
+
+
+def _random_overlapping_store(tmp_path, seed: int = 0):
+    """Three overlapping compact partitions over 90 loci with random LD.
+
+    Overlapping partitions get independently drawn values for the pairs and
+    diagonals they share (so the ownership rule decides which value wins),
+    and one locus has a zero diagonal (its pairs must be dropped).
+    """
+    from tests._partition_fixtures import make_custom_partitioned_store
+
+    rng = np.random.default_rng(seed)
+    loci = np.sort(rng.choice(np.arange(1_000, 100_000), 90, replace=False))
+    zero_diag = int(loci[37])
+    bounds = [(0, 40), (30, 70), (60, 89)]
+    partitions: dict[tuple[int, int], list[tuple[int, int, float]]] = {}
+    for lo_idx, hi_idx in bounds:
+        rows: list[tuple[int, int, float]] = []
+        for a in range(lo_idx, hi_idx + 1):
+            pa = int(loci[a])
+            diag = 0.0 if pa == zero_diag else float(rng.uniform(0.5, 1.0))
+            rows.append((pa, pa, diag))
+            for b in range(a + 1, min(a + 15, hi_idx) + 1):
+                rows.append((pa, int(loci[b]), float(rng.uniform(-0.4, 0.4))))
+        partitions[(int(loci[lo_idx]), int(loci[hi_idx]))] = rows
+    store = make_custom_partitioned_store(tmp_path, partitions)
+    return store, list(partitions), loci
+
+
+def test_iter_owned_pair_chunks_matches_chromosome_load(tmp_path) -> None:
+    from ldetect_lite._util.covariance_array import (
+        iter_owned_pair_chunks,
+        load_chromosome_covariance,
+        read_owned_index,
+    )
+
+    store, parts, loci = _random_overlapping_store(tmp_path)
+    first, last = int(loci[0]), int(loci[-1])
+    full = load_chromosome_covariance("chr1", store, parts, first, last)
+    index = read_owned_index("chr1", store, parts, first, last)
+    chunks = list(
+        iter_owned_pair_chunks(
+            "chr1", store, parts, first, last, index.diag_pos, index.diag_val,
+            chunk_rows=7,
+        )
+    )
+    assert len(chunks) > len(parts)  # really chunked
+    np.testing.assert_array_equal(np.concatenate([c.i_pos for c in chunks]), full.i_pos)
+    np.testing.assert_array_equal(np.concatenate([c.j_pos for c in chunks]), full.j_pos)
+    # Same values bit for bit, in the same order.
+    np.testing.assert_array_equal(np.concatenate([c.r2 for c in chunks]), full.r2)
+    np.testing.assert_array_equal(
+        np.unique(np.concatenate([c.loci for c in chunks])), full.loci
+    )
+    np.testing.assert_array_equal(index.loci, full.loci)
+
+
+def test_add_pairs_to_weights_is_chunk_invariant() -> None:
+    from ldetect_lite.dp_split import _add_pairs_to_weights
+
+    rng = np.random.default_rng(3)
+    i_pos = np.sort(rng.integers(0, 1_000, 5_000))
+    j_pos = i_pos + rng.integers(1, 200, 5_000)
+    r2 = rng.random(5_000)
+    cut_pos = np.array([100, 250, 400, 555, 700, 1_300])
+    whole = np.zeros((6, 6))
+    _add_pairs_to_weights(whole, cut_pos, i_pos, j_pos, r2)
+    chunked = np.zeros((6, 6))
+    for s in range(0, 5_000, 333):
+        _add_pairs_to_weights(
+            chunked, cut_pos, i_pos[s:s + 333], j_pos[s:s + 333], r2[s:s + 333]
+        )
+    np.testing.assert_array_equal(chunked, whole)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"min_size": 1},
+        {"min_size": 6},
+        {"min_size": 1, "max_size": 30},
+        {"min_size": 1, "thr_r2": 0.02},
+        {"min_size": 1, "max_r2": 0.08},
+        {"min_size": 1, "min_size_bp": 5_000, "max_size_bp": 60_000},
+    ],
+)
+@pytest.mark.parametrize("all_candidates", [False, True])
+def test_dp_from_files_matches_in_memory(tmp_path, kwargs, all_candidates) -> None:
+    from ldetect_lite._util.covariance_array import load_chromosome_covariance
+    from ldetect_lite.dp_split import optimal_partitions_from_files
+
+    store, parts, loci = _random_overlapping_store(tmp_path)
+    first, last = int(loci[0]), int(loci[-1])
+    candidates = None if all_candidates else [int(x) for x in loci[3:-3:4]]
+    kwargs = {"max_size": loci.size, "max_k": 12, **kwargs}
+    cov = load_chromosome_covariance("chr1", store, parts, first, last)
+
+    expected = optimal_partitions(
+        cov, first, last, cov.loci if candidates is None else candidates, **kwargs
+    )
+    got = optimal_partitions_from_files(
+        "chr1", store, parts, first, last, candidates, **kwargs
+    )
+    assert expected  # the case is not vacuous
+    # Bitwise equality: same pairs, same values, same accumulation order.
+    assert [(r.n_block, r.cost, r.loci) for r in got] == [
+        (r.n_block, r.cost, r.loci) for r in expected
+    ]
+
+
+def test_dp_from_files_resolves_divergent_overlap_like_in_memory(tmp_path) -> None:
+    from ldetect_lite._util.covariance_array import load_chromosome_covariance
+    from ldetect_lite.dp_split import optimal_partitions_from_files
+    from tests._partition_fixtures import (
+        divergent_overlap_partitions,
+        make_custom_partitioned_store,
+    )
+
+    rows = divergent_overlap_partitions()
+    store = make_custom_partitioned_store(tmp_path, rows)
+    parts = list(rows)
+    cov = load_chromosome_covariance("chr1", store, parts, 100, 500)
+    kwargs = {"min_size": 1, "max_size": 5, "max_k": 5}
+    expected = optimal_partitions(cov, 100, 500, [200, 300, 400], **kwargs)
+    got = optimal_partitions_from_files(
+        "chr1", store, parts, 100, 500, [200, 300, 400], **kwargs
+    )
+    assert [(r.n_block, r.cost, r.loci) for r in got] == [
+        (r.n_block, r.cost, r.loci) for r in expected
+    ]
+
+
+def test_dp_from_files_handles_locus_seen_only_as_hi(tmp_path) -> None:
+    """A locus with no diagonal row and no row of its own (only ever a pair's
+    `hi`) is missing from the partition index but is a locus of the
+    materialized load. The streaming path must notice and match anyway."""
+    from ldetect_lite._util.covariance_array import (
+        load_chromosome_covariance,
+        read_owned_index,
+    )
+    from ldetect_lite.dp_split import optimal_partitions_from_files
+    from tests._partition_fixtures import make_custom_partitioned_store
+
+    rows = {
+        (100, 600): [
+            (100, 100, 1.0), (200, 200, 1.0), (300, 300, 1.0), (400, 400, 1.0),
+            (100, 200, 0.6), (200, 300, 0.3), (300, 400, 0.5), (100, 400, 0.1),
+            (300, 600, 0.4),  # 600: only ever a `hi`, no diagonal
+        ],
+    }
+    store = make_custom_partitioned_store(tmp_path, rows)
+    parts = list(rows)
+    cov = load_chromosome_covariance("chr1", store, parts, 100, 600)
+    index = read_owned_index("chr1", store, parts, 100, 600)
+    assert 600 in cov.loci and 600 not in index.loci
+
+    kwargs = {"min_size": 1, "max_size": 5, "max_k": 5}
+    for candidates in ([200, 300, 400], None):
+        expected = optimal_partitions(
+            cov, 100, 600, cov.loci if candidates is None else candidates, **kwargs
+        )
+        got = optimal_partitions_from_files(
+            "chr1", store, parts, 100, 600, candidates, **kwargs
+        )
+        assert [(r.n_block, r.cost, r.loci) for r in got] == [
+            (r.n_block, r.cost, r.loci) for r in expected
+        ]

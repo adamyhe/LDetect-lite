@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,6 +31,41 @@ class CovariancePartition:
     i_pos: np.ndarray
     j_pos: np.ndarray
     shrink_ld: np.ndarray
+
+
+@dataclass(frozen=True)
+class OwnedIndex:
+    """Index-only view of a chromosome's covariance partitions.
+
+    ``loci`` are the owned partitions' ``lo`` index values in range (rows'
+    ``hi`` endpoints are not read, so this can miss a locus that only appears
+    as ``hi``; :func:`iter_owned_pair_chunks` reports the exact row loci).
+    ``diag_pos``/``diag_val`` are the unique owned diagonal entries, first
+    occurrence winning, as the materialized loaders use.
+    """
+
+    loci: np.ndarray
+    diag_pos: np.ndarray
+    diag_val: np.ndarray
+    loci_index_seconds: float = 0.0
+    diag_read_seconds: float = 0.0
+    index_read_seconds: float = 0.0
+
+
+@dataclass(frozen=True)
+class OwnedPairChunk:
+    """One chunk of owned, normalized covariance pairs.
+
+    ``loci`` are the distinct endpoints of every owned in-range row in the
+    chunk (diagonal rows included, before normalization), matching how
+    :func:`load_chromosome_covariance` defines ``loci``. ``i_pos < j_pos``
+    pairs with positive diagonals and their ``r2`` follow in ``(i, j)`` order.
+    """
+
+    loci: np.ndarray
+    i_pos: np.ndarray
+    j_pos: np.ndarray
+    r2: np.ndarray
 
 
 @dataclass(frozen=True)
@@ -325,12 +361,6 @@ def metric_from_files(
     if bp.size == 0:
         return {"sum": 0.0, "N_nonzero": 0, "N_zero": 0.0}
 
-    loci_chunks: list[np.ndarray] = []
-    diag_pos_chunks: list[np.ndarray] = []
-    diag_val_chunks: list[np.ndarray] = []
-    index_read_seconds = 0.0
-    loci_index_seconds = 0.0
-    diag_read_seconds = 0.0
     row_read_seconds = 0.0
     normalize_seconds = 0.0
     crossing_seconds = 0.0
@@ -339,56 +369,18 @@ def metric_from_files(
     normalized_rows = 0
     crossing_rows = 0
 
-    for p_index, (start, end) in enumerate(partitions):
-        path = store.partition_path(name, start, end)
-        lower_min, lower_max, include_lower_min = _owned_bounds(
-            partitions, p_index, snp_first, snp_last
-        )
-        with open_covariance_reader(path, start, end) as reader:
-            index_start = time.perf_counter()
-            loci = reader.read_loci()
-            lower_owned = (
-                loci >= lower_min if include_lower_min else loci > lower_min
-            )
-            loci_in_range = (
-                (loci >= snp_first)
-                & (loci <= snp_last)
-                & lower_owned
-                & (loci <= lower_max)
-            )
-            if np.any(loci_in_range):
-                loci_chunks.append(loci[loci_in_range])
-            loci_index_seconds += time.perf_counter() - index_start
-
-            diag_start = time.perf_counter()
-            diag_pos, diag_val = reader.read_diagonal()
-            diag_in_range = (
-                (diag_pos >= snp_first)
-                & (diag_pos <= snp_last)
-                & (diag_pos >= lower_min if include_lower_min else diag_pos > lower_min)
-                & (diag_pos <= lower_max)
-            )
-            if np.any(diag_in_range):
-                diag_pos_chunks.append(diag_pos[diag_in_range])
-                diag_val_chunks.append(diag_val[diag_in_range])
-            diag_read_seconds += time.perf_counter() - diag_start
-            index_read_seconds += time.perf_counter() - index_start
-
-    if not loci_chunks:
+    index = read_owned_index(name, store, partitions, snp_first, snp_last)
+    index_read_seconds = index.index_read_seconds
+    loci_index_seconds = index.loci_index_seconds
+    diag_read_seconds = index.diag_read_seconds
+    if index.loci.size == 0:
         return {"sum": 0.0, "N_nonzero": 0, "N_zero": 0.0}
 
-    loci = np.unique(np.concatenate(loci_chunks))
-    n_zero = _metric_n_zero(loci, bp)
-    if not diag_pos_chunks:
+    n_zero = _metric_n_zero(index.loci, bp)
+    if index.diag_pos.size == 0:
         return {"sum": 0.0, "N_nonzero": 0, "N_zero": n_zero}
-
-    diag_pos = np.concatenate(diag_pos_chunks)
-    diag_val = np.concatenate(diag_val_chunks)
-    order = np.argsort(diag_pos, kind="stable")
-    diag_pos = diag_pos[order]
-    diag_val = diag_val[order]
-    unique_diag_pos, unique_idx = np.unique(diag_pos, return_index=True)
-    unique_diag_val = diag_val[unique_idx]
+    unique_diag_pos = index.diag_pos
+    unique_diag_val = index.diag_val
 
     total_sum = 0.0
     n_nonzero = 0
@@ -455,6 +447,152 @@ def metric_from_files(
         f"crossing_seconds={crossing_seconds:.6f}"
     )
     return {"sum": total_sum, "N_nonzero": n_nonzero, "N_zero": n_zero}
+
+
+def read_owned_index(
+    name: str,
+    store: CovarianceStore,
+    partitions: list[tuple[int, int]],
+    snp_first: int,
+    snp_last: int,
+) -> OwnedIndex:
+    """Read each partition's owned loci and diagonal index (no covariance rows)."""
+    loci_chunks: list[np.ndarray] = []
+    diag_pos_chunks: list[np.ndarray] = []
+    diag_val_chunks: list[np.ndarray] = []
+    index_read_seconds = 0.0
+    loci_index_seconds = 0.0
+    diag_read_seconds = 0.0
+
+    for p_index, (start, end) in enumerate(partitions):
+        path = store.partition_path(name, start, end)
+        lower_min, lower_max, include_lower_min = _owned_bounds(
+            partitions, p_index, snp_first, snp_last
+        )
+        with open_covariance_reader(path, start, end) as reader:
+            index_start = time.perf_counter()
+            loci = reader.read_loci()
+            lower_owned = (
+                loci >= lower_min if include_lower_min else loci > lower_min
+            )
+            loci_in_range = (
+                (loci >= snp_first)
+                & (loci <= snp_last)
+                & lower_owned
+                & (loci <= lower_max)
+            )
+            if np.any(loci_in_range):
+                loci_chunks.append(loci[loci_in_range])
+            loci_index_seconds += time.perf_counter() - index_start
+
+            diag_start = time.perf_counter()
+            diag_pos, diag_val = reader.read_diagonal()
+            diag_in_range = (
+                (diag_pos >= snp_first)
+                & (diag_pos <= snp_last)
+                & (diag_pos >= lower_min if include_lower_min else diag_pos > lower_min)
+                & (diag_pos <= lower_max)
+            )
+            if np.any(diag_in_range):
+                diag_pos_chunks.append(diag_pos[diag_in_range])
+                diag_val_chunks.append(diag_val[diag_in_range])
+            diag_read_seconds += time.perf_counter() - diag_start
+            index_read_seconds += time.perf_counter() - index_start
+
+    empty_i = np.array([], dtype=np.int64)
+    empty_f = np.array([], dtype=np.float64)
+    loci_all = np.unique(np.concatenate(loci_chunks)) if loci_chunks else empty_i
+    if not diag_pos_chunks:
+        return OwnedIndex(
+            loci_all, empty_i, empty_f,
+            loci_index_seconds, diag_read_seconds, index_read_seconds,
+        )
+    diag_pos = np.concatenate(diag_pos_chunks)
+    diag_val = np.concatenate(diag_val_chunks)
+    order = np.argsort(diag_pos, kind="stable")
+    diag_pos = diag_pos[order]
+    diag_val = diag_val[order]
+    unique_diag_pos, unique_idx = np.unique(diag_pos, return_index=True)
+    return OwnedIndex(
+        loci_all, unique_diag_pos, diag_val[unique_idx],
+        loci_index_seconds, diag_read_seconds, index_read_seconds,
+    )
+
+
+def iter_owned_pair_chunks(
+    name: str,
+    store: CovarianceStore,
+    partitions: list[tuple[int, int]],
+    snp_first: int,
+    snp_last: int,
+    diag_pos: np.ndarray,
+    diag_val: np.ndarray,
+    chunk_rows: int = _DEFAULT_CHUNK_ROWS,
+) -> Iterator[OwnedPairChunk]:
+    """Stream owned, normalized pairs partition by partition.
+
+    Uses the same ownership rule and r2 normalization as
+    :func:`load_chromosome_covariance`, and the same pair order: compact rows
+    are sorted by ``(lo, hi)`` within a partition and owned ``lo`` ranges are
+    disjoint and ascending, so the concatenated stream is in ``(i, j)`` order.
+    Peak memory is one chunk.
+    """
+    for p_index, (start, end) in enumerate(partitions):
+        lower_min, lower_max, include_lower_min = _owned_bounds(
+            partitions, p_index, snp_first, snp_last
+        )
+        path = store.partition_path(name, start, end)
+        with open_covariance_reader(path, start, end) as reader:
+            for chunk in reader.iter_owned_rows(
+                lower_min,
+                lower_max,
+                snp_first,
+                snp_last,
+                chunk_rows,
+                include_lower_min=include_lower_min,
+            ):
+                pair_mask = chunk.lo < chunk.hi
+                i_pos, j_pos, r2 = _normalize_pairs(
+                    chunk.lo[pair_mask],
+                    chunk.hi[pair_mask],
+                    chunk.shrink_ld[pair_mask],
+                    diag_pos,
+                    diag_val,
+                )
+                yield OwnedPairChunk(
+                    loci=unique_loci(chunk.lo, chunk.hi),
+                    i_pos=i_pos,
+                    j_pos=j_pos,
+                    r2=r2,
+                )
+
+
+def _normalize_pairs(
+    pair_i: np.ndarray,
+    pair_j: np.ndarray,
+    pair_s: np.ndarray,
+    unique_diag_pos: np.ndarray,
+    unique_diag_val: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Keep pairs whose two diagonals exist and are > 0; return their r2."""
+    n_diag = unique_diag_pos.size
+    if n_diag == 0 or pair_i.size == 0:
+        empty_i = np.array([], dtype=np.int64)
+        return empty_i, empty_i, np.array([], dtype=np.float64)
+    diag_i_idx = np.searchsorted(unique_diag_pos, pair_i)
+    diag_j_idx = np.searchsorted(unique_diag_pos, pair_j)
+    has_diag = (diag_i_idx < n_diag) & (diag_j_idx < n_diag)
+    safe_i_idx = np.minimum(diag_i_idx, n_diag - 1)
+    safe_j_idx = np.minimum(diag_j_idx, n_diag - 1)
+    has_diag &= (unique_diag_pos[safe_i_idx] == pair_i) & (
+        unique_diag_pos[safe_j_idx] == pair_j
+    )
+    diag_i = unique_diag_val[diag_i_idx[has_diag]]
+    diag_j = unique_diag_val[diag_j_idx[has_diag]]
+    positive = (diag_i > 0.0) & (diag_j > 0.0)
+    pair_s = pair_s[has_diag][positive]
+    r2 = pair_s * pair_s / (diag_i[positive] * diag_j[positive])
+    return pair_i[has_diag][positive], pair_j[has_diag][positive], r2
 
 
 def _metric_partition_results_parallel(
@@ -661,29 +799,12 @@ def _metric_crossing_sum(
     Returns ``(sum, n_rows_summed)``. ``n_rows_summed == 0`` means nothing
     contributed (the sum is then 0.0 and should not be added).
     """
-    n_diag = unique_diag_pos.size
-    if n_diag == 0:
-        return 0.0, 0
-    diag_i_idx = np.searchsorted(unique_diag_pos, pair_i)
-    diag_j_idx = np.searchsorted(unique_diag_pos, pair_j)
-    has_diag = (diag_i_idx < n_diag) & (diag_j_idx < n_diag)
-    safe_i_idx = np.minimum(diag_i_idx, n_diag - 1)
-    safe_j_idx = np.minimum(diag_j_idx, n_diag - 1)
-    has_diag &= (unique_diag_pos[safe_i_idx] == pair_i) & (
-        unique_diag_pos[safe_j_idx] == pair_j
+    _, _, r2 = _normalize_pairs(
+        pair_i, pair_j, pair_s, unique_diag_pos, unique_diag_val
     )
-    if not np.any(has_diag):
+    if r2.size == 0:
         return 0.0, 0
-    pair_s = pair_s[has_diag]
-    diag_i = unique_diag_val[diag_i_idx[has_diag]]
-    diag_j = unique_diag_val[diag_j_idx[has_diag]]
-    positive = (diag_i > 0.0) & (diag_j > 0.0)
-    count = int(np.count_nonzero(positive))
-    if count == 0:
-        return 0.0, 0
-    pair_s = pair_s[positive]
-    r2 = pair_s * pair_s / (diag_i[positive] * diag_j[positive])
-    return float(np.sum(r2)), count
+    return float(np.sum(r2)), int(r2.size)
 
 
 def _owned_bounds(

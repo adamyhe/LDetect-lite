@@ -581,3 +581,27 @@ Peak RSS per process rose by about 50 MB (`--workers 4`: 355 MB to 412 MB; seria
 **CLI:** no change.
 
 ---
+
+## 24. Streaming DP weight matrix (`dp_split.py`, `_util/covariance_array.py`; `dp-ld-splitter` branch)
+
+**Affected code:** `optimal_partitions_from_files`, `_add_pairs_to_weights` and `_solve` in `src/ldetect_lite/dp_split.py`; `read_owned_index` and `iter_owned_pair_chunks` in `src/ldetect_lite/_util/covariance_array.py`; the `dp` subset in `pipeline.py`
+
+`--subset dp` used to load the whole chromosome's covariance with `load_chromosome_covariance`, then reduce it to the n_meta × n_meta weight matrix W (summed r² between candidate intervals). The load kept the raw per-partition arrays next to the de-duplicated chromosome arrays, and the DP made further full-length copies. Peak memory was about 150-215 bytes per covariance pair: 26 GiB on EUR chr21, 256 GiB on chr2 and 316 GiB on chr11. Only W, at most ~13k × 13k, is needed.
+
+The DP now builds W the way `metric_from_files` computes the metric. One index-only pass reads each partition's loci and diagonals. A second pass streams each partition's owned rows, normalizes them to r², maps both endpoints to meta-nodes by position and adds them into W one chunk at a time. With `--dp-max-r2` below 1, one extra pass first collects the strong pairs that remove candidates. The pipeline still uses an in-memory `ChromosomeCovariance` when it already has one loaded.
+
+**Exactness:** bitwise identical. Compact rows are stored sorted by `(lo, hi)` and each partition owns a disjoint, ascending `lo` range, so the stream visits pairs in the same order the in-memory path sorts them into, and chunked `np.add.at` gives the same sums as one call. The cheap index can in principle miss a locus that only appears as a pair's `hi`; the weight pass collects the exact loci and re-accumulates only if that changes the cut set (it never did on EUR). Unit tests compare the stream with `load_chromosome_covariance` on random overlapping partitions that disagree on shared values, and streaming with in-memory DP across SNP and bp size limits, `thr_r2`, `max_r2` and all-loci candidates. At genome scale (job 4157993), `find-minima --subset dp` reproduced the earlier whole-chromosome results exactly on EUR chr11 and chr21 at min_size 1 and 5000: every point of the cost curve and the cut positions at fourier_ls's K.
+
+**Memory and speed:** shared AMD EPYC 7763 node (cbsubscb16), relative numbers only.
+
+| | before | after |
+|---|---:|---:|
+| chr21 peak RSS | 26 GiB | 0.45 GB |
+| chr11 peak RSS | 316 GiB | 1.5 GB |
+| chr2 peak RSS (largest W) | 256 GiB | 3.2 GiB |
+| chr21, one arm (load + DP vs whole `find-minima`) | 38 + 17 s | 28 s |
+| chr11, one arm | 558 + 207 s | 265 s |
+
+**CLI:** no change.
+
+---
