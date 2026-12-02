@@ -26,10 +26,13 @@ so memory and compute stay bounded on whole chromosomes.
   autosomes (`notes/findings/dp-splitter-genome-comparison.md`): at
   fourier_ls's block count the DP's cost is ~1e-5 of fourier_ls's, verified
   independently, but its blocks are far less even.
-- Blocking the merge: memory. The DP loads the whole chromosome's covariance
-  (26-316 GiB per chromosome, vs 2-10 GB for fourier_ls's whole
-  `ldetect run`). To do: stream the n_meta x n_meta weight matrix from the
-  partitions (expected < 10 GB), then a max-block-size arm on the same run.
+- Memory fixed (7b18563): the DP streams its weight matrix from the
+  partitions instead of loading the chromosome's covariance, 0.45-3.2 GiB
+  per chromosome instead of 26-316 GiB, with bitwise-identical results.
+- Max-block-size arms run: a 30,000-SNP cap keeps blocks in fourier_ls's
+  size range for a median 15% more cost, but forces costly cuts through
+  long-range LD on chr11, chr6 and chr12. To do: pick how to cap around
+  long-range LD (exempt known regions, bp cap, or accept), then the PR.
 
 ### Whole-genome runtime benchmark (`dp-ld-splitter` branch)
 

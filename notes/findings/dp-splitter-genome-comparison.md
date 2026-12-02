@@ -1,15 +1,18 @@
 # DP splitter vs fourier_ls, genome-wide EUR — findings
 
-**Findings summary (current as of 2026-11-24).** Distilled for human review.
+**Findings summary (current as of 2026-12-01).** Distilled for human review.
 Dated raw log with job IDs, scripts and the per-chromosome tables:
 [`notes/logs/dp-splitter-genome-comparison-2026-11.md`](../logs/dp-splitter-genome-comparison-2026-11.md).
-Branch `dp-ld-splitter` at 9af9fbb (rebased onto v0.5.3 `main`).
+Branch `dp-ld-splitter`: comparison at 9af9fbb (rebased onto v0.5.3 `main`);
+streaming DP and the max-block-size arms at 7b18563.
 
-**Status: not mergeable as is.** The DP gives far lower cost than fourier_ls,
-and the comparison is verified, but it needs 26–316 GiB per chromosome
-(fourier_ls's whole `ldetect run` needs 2–10 GB, 40 GB on chr11). The fix
-(streaming the DP weight matrix from the partitions) is described under
-[Memory](#memory) and has not been implemented yet.
+**Status: the memory blocker is fixed.** The DP gives far lower cost than
+fourier_ls, and the comparison is verified. It used to need 26–316 GiB per
+chromosome; the streaming DP (7b18563) needs 0.45–3.2 GiB with bitwise-identical
+results (see [Memory](#memory)). A 30,000-SNP block cap keeps the DP's blocks
+in fourier_ls's size range at little cost on 19 chromosomes, but forces costly
+cuts through long-range LD on chr11, chr6 and chr12
+([Max block size](#max-block-size)).
 
 ## Setup
 
@@ -75,10 +78,11 @@ its cost. The DP places none there.
 
 - The DP is cheaper partly by making blocks very uneven. Unconstrained, it
   produces 18-SNP and 155,722-SNP blocks. A 5,000-SNP minimum halves the CV
-  for about 4× the cost genome-wide (3–7× per chromosome), but blocks still reach 81k SNPs (3× the
-  largest fourier_ls block). A maximum block size (`--dp-max-size`,
-  `--dp-max-size-bp`) was not tested and is the obvious next arm for
-  downstream use, where block size sets matrix cost.
+  for about 4× the cost genome-wide (3–7× per chromosome), but blocks still
+  reach 81k SNPs (3× the largest fourier_ls block). Adding a 30,000-SNP
+  maximum brings the CV to 0.53 for a median 15% more; see
+  [Max block size](#max-block-size) for the three chromosomes where it costs
+  far more.
 - Only ~20–25% of DP boundaries fall within 100 kb of a fourier_ls boundary,
   so the DP is a different partition, not a refinement.
 - Restricting candidates to width-25 filter minima means the DP is optimal
@@ -107,42 +111,71 @@ its cost. The DP places none there.
 | | Peak RSS |
 |---|---:|
 | fourier_ls `ldetect run` (whole pipeline, 4 workers) | 2.0–9.2 GB; 40 GB on chr11 |
-| DP, whole-chromosome load | 26 GiB (chr21) – 316 GiB (chr11) |
+| DP, whole-chromosome load (before 7b18563) | 26 GiB (chr21) – 316 GiB (chr11) |
+| DP, streaming (7b18563) | 0.45 GB (chr21) – 3.2 GiB (chr2) |
 
-The DP peak is about 150–215 bytes per covariance pair (chr2: 1.74 billion
-pairs, 256 GiB; chr11, the worst: 1.59 billion, 316 GiB). It comes from `load_chromosome_covariance`, which the
-pipeline also uses for `--subset dp`:
+The old peak, about 150–215 bytes per covariance pair, came from
+`load_chromosome_covariance`: it kept the raw per-partition arrays alongside
+the de-duplicated chromosome arrays, and `optimal_partitions` made further
+full-length copies before reducing everything to the n_meta × n_meta weight
+matrix W, the only thing the DP needs.
 
-- it keeps the raw per-partition arrays (`partition_arrays`, overlapping
-  rows included) alongside the deduplicated chromosome arrays;
-- building those arrays concatenates, sorts and masks full copies;
-- `optimal_partitions` then makes further full-length copies (region mask,
-  loci indices, meta-node indices) before reducing everything to the
-  n_meta × n_meta weight matrix W.
+`optimal_partitions_from_files` now streams W from the partitions in the same
+two passes as `metric_from_files` (index, then each partition's owned pairs
+as r², added into W chunk by chunk). The pipeline uses it unless the
+covariance is already loaded. Rows are sorted by `(lo, hi)` and owned ranges
+are disjoint and ascending, so pairs are accumulated in the same order as
+before and the results are bitwise identical: on chr11 and chr21, at min_size
+1 and 5000, every point of the cost curve and the cut positions at
+fourier_ls's K match the whole-chromosome run (job 4157993). One arm of
+`find-minima --subset dp` now takes 28 s on chr21 and 265 s on chr11, against
+38 + 17 s and 558 + 207 s for load plus DP before. Peak memory is now the
+dense W/L/E matrices (chr2's is the largest), which is where step 3 of the
+original plan (computing block costs during the DP sweep,
+`notes/shrinkage_ld_optimized_dynamic_programming.md` §2) would help if it is
+ever needed. Reusing the pipeline's covariance cache for fourier_ls metrics
+(step 2) no longer matters for memory.
 
-Only W is needed. It is at most 13k × 13k (chr2), so W, its suffix matrix L
-and the block-cost matrix E together are ~4 GB. Planned fix:
+## Max block size
 
-1. **Stream W from the partitions**, in the same two passes
-   `metric_from_files` already uses: pass 1 collects loci and diagonals;
-   pass 2 normalizes each partition's owned pairs (its ownership rule already
-   matches `metric_from_arrays` to every digit), maps them to meta-node
-   indices and accumulates into W. Pairs above `max_r2` are kept aside for the
-   `max_r2` constraint. Peak memory becomes the largest partition plus
-   W/L/E, expected under 10 GB on every chromosome.
-2. **Reuse the pipeline's covariance cache when it is already loaded** for
-   fourier_ls metrics, instead of loading a second copy.
-3. Later, if needed: drop E or L (compute block costs during the DP sweep,
-   per the design note `notes/shrinkage_ld_optimized_dynamic_programming.md`
-   §2) to bring the dense part from 3 to 1 n_meta² matrix.
+Two more arms at fourier_ls's K on all 22 chromosomes (job 4158015, through
+the streaming DP): `max30000` (at most 30,000 SNPs per block, about 1.2× the
+largest fourier_ls block) and `min5000_max30000` (5,000–30,000).
 
-The whole-chromosome load also dominates DP wall time: 38–886 s of loading
-versus 17–414 s per DP arm.
+| | fourier_ls | unconstrained | min5000 | max30000 | min5000 + max30000 |
+|---|---:|---:|---:|---:|---:|
+| Cost / fourier_ls, median per chromosome | 1 | 1.2e-5 | 4.0e-5 | 5.5e-5 | 8.3e-5 |
+| Highest ratio | 1 | 0.022 | 0.076 | 0.046 (chr11) | 0.086 (chr21) |
+| Block size, SNPs | 57–24,748 | 18–155,722 | 5,000–81,381 | 18–29,990 | 5,000–29,990 |
+| Block-size CV, median per chromosome | 0.34 | 1.28 | 0.62 | 0.88 | 0.53 |
+| Boundaries within 100 kb of fourier_ls | — | 21% | 25% | 23% | 25% |
+| Max crossing r² | 0.999 | ≤ 0.012 | ≤ 0.096 | 0.958 | 0.958 |
+
+- **Cheap on most chromosomes.** Adding the cap to the 5,000-SNP minimum
+  costs a median 15% more per chromosome; on 19 chromosomes the capped cost
+  stays between 0.03 and 5.8. With both limits the block-size spread
+  (CV 0.53) is close to fourier_ls's (0.34).
+- **Costly where the DP had kept long-range LD whole.** Uncapped, the DP put
+  chr11 44.8–60.5 Mb (across the centromere), chr6 25.0–36.8 Mb (the MHC)
+  and chr6 52.0–71.6 Mb (the centromere) in single blocks. The cap forces
+  cuts inside them:
+  - chr11: 17,659 (vs 1.41 with min5000 alone), 94% from one cut at
+    49.5 Mb crossed by 902 pairs with r² > 0.5. fourier_ls also has a
+    costly cut nearby (49.9 Mb).
+  - chr6: 71, from cuts at 29.6 Mb (MHC) and 57.4 Mb.
+  - chr12: 58, 99% from one cut at 39.6 Mb, near the centromere.
+
+  The DP is exactly optimal over the candidates, so no placement of cuts
+  under a 30,000-SNP cap does better there. Even so, the capped DP's worst
+  chromosome is 0.046 of fourier_ls's cost.
+- **Checks:** every block respects its arm's limits; each per-boundary
+  decomposition sums back to its cost; block counts match the earlier run;
+  the rebuilt pipeline reproduced all 22 per-chromosome BEDs byte for byte.
 
 ## Next steps
 
-1. Streaming W (above), checked on chr21 and chr11 to give bit-identical DP
-   cut positions and costs to this run's.
-2. A max-block-size arm (`--dp-max-size 30000` or a bp limit) on the same
-   genome run.
-3. Then the `dp-ld-splitter` PR.
+1. Decide how to cap block size around long-range LD: let blocks exceed the
+   cap only in known long-range-LD regions (centromeres, MHC), use a bp cap
+   (`--dp-max-size-bp`) instead of a SNP cap, or accept the cap and report
+   these few costly boundaries.
+2. Then the `dp-ld-splitter` PR.

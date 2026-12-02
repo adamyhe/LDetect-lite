@@ -1,4 +1,4 @@
-# DP splitter genome-wide comparison — log (2026-11-22 to 2026-11-24)
+# DP splitter genome-wide comparison — log (2026-11-22 to 2026-12-01)
 
 Raw log behind
 [`notes/findings/dp-splitter-genome-comparison.md`](../findings/dp-splitter-genome-comparison.md).
@@ -6,17 +6,24 @@ Raw log behind
 - **Scripts** (out of tree, `/home2/ayh8/ldetect-bench/`):
   `dp_probe_chr21.{sh,py}`, `dp_cost_check.{sh,py}`, `dp_genome_compare.py`
   (`chrom` / `summarize` modes), `dp_genome_eur.sh` (pipeline + DP job;
-  `CHROMS`, `DP_JOBS`, `SNAKEFILE_REF` env), `dp_metric_verify.{sh,py}`.
+  `CHROMS`, `DP_JOBS`, `SNAKEFILE_REF` env), `dp_metric_verify.{sh,py}`,
+  `dp_stream_validate.sh` + `dp_stream_compare.py` (streaming DP vs
+  4144262), `dp_maxsize_eur.sh` + `dp_maxsize_compare.py` (max-block-size
+  arms through the streaming DP, decomposition from one streamed pass),
+  `dp_stream.patch` (the streaming change before it was committed as
+  7b18563; sha256 prefix aec72e29de41).
 - **Raw results**: `results-dp-probe-4144157/`, `results-dp-smoke-4144205/`,
   `results-dp-genome-4144223/`, `results-dp-verify-4144261/`,
-  `results-dp-genome-4144262/`, and the merged
+  `results-dp-genome-4144262/`, `results-dp-stream-4157993/`,
+  `results-dp-maxsize-4158015/`, and the merged
   `results-dp-genome-combined/` (`SOURCES.txt` says which run each chromosome
   came from).
 - **Refs**: 9af9fbb (`dp-ld-splitter` after the rebase onto v0.5.3 and the
   `--all-breakpoint-subsets` fix) for 4144205/4144223; c8116fc for
   4144261/4144262 (same library code, plus the runtime-benchmark download
   check), with `examples/ldetect_original/Snakefile` from
-  `snakefile-download-check` 2a6b6d4 (PR #25).
+  `snakefile-download-check` 2a6b6d4 (PR #25). 4157993/4158015: 98e2899 +
+  `dp_stream.patch` (identical to the library code in 7b18563).
 - **Nodes**: AMD EPYC 7763 (cbsubscb16) for the genome jobs, cbsubscb18 for
   the probe and verification. Shared nodes, so timings are indicative only.
 
@@ -32,6 +39,8 @@ Raw log behind
 | 4144223 | Genome job, all 22, `DP_JOBS=3` | chr21 VCF download corrupt (`bgzf_uncompress: invalid distance too far back`; `wget -q` exits 0) → motivated PR #25. chr2 and chr6 DP OOM-killed: 663 GB total with chr1/chr3 alongside, 640 GB allocated. 19 chromosomes done. 4 h 59 m |
 | 4144261 | chr21 independent rescoring with `metric_from_files` + per-boundary decomposition | all three costs match to every printed digit |
 | 4144262 | Rerun chr11, 6, 2, 14, 22, 21, `DP_JOBS=1`, with decomposition and crossing-r² diagnostics | ok, 2 h 50 m (pipeline 1 h 35 m, DP 1 h 14 m) |
+| 4157993 | Streaming DP validation: rebuild chr11, `find-minima --subset dp` on chr11 and chr21 (saved cache), min_size 1 and 5000 | exact match to 4144262 (all curve points, cut positions at K); 1 h 42 m |
+| 4158015 | Max-block-size arms `max30000`, `min5000_max30000`, all 22, streaming DP, `DP_JOBS=6`, 256 GB | ok, 5 h 44 m (pipeline 5 h 0 m, DP 41 m); chr7 VCF download failed `gzip -t` once (CRC error) and passed on retry |
 
 The 4144223 working tree, including the 337 GB covariance cache, was on node
 `/workdir` and removed at job end, which is why 4144262 rebuilt the caches.
@@ -143,3 +152,59 @@ was correct.
   ratio showed as 0.000; now `.3g` plus per-chromosome median and max.
 - In snakemake targets, the breakpoint JSON is not a declared output of
   `run_ldetect`; per-chromosome runs target `results/EUR/{c}/{c}-ld-blocks.bed`.
+
+## Streaming DP validation (4157993)
+
+`find-minima --subset dp` (streaming) vs 4144262's whole-chromosome
+`optimal_partitions`, `/usr/bin/time -v`:
+
+| chr | arm | curve points | mismatches | cut positions at K | peak RSS | wall |
+|---:|---|---:|---:|---|---:|---:|
+| 21 | unconstrained | 500 | 0 | identical (K=24) | 446 MB | 28 s |
+| 21 | min5000 | 45 | 0 | identical | 452 MB | 27 s |
+| 11 | unconstrained | 500 | 0 | identical (K=84) | 1,542 MB | 265 s |
+| 11 | min5000 | 164 | 0 | identical | 1,535 MB | 266 s |
+
+Max |cost difference| 0 everywhere. No run logged a second weight pass (the
+index loci were the exact row loci).
+
+## Max block size (4158015)
+
+Costs at fourier_ls's K; `near` = boundaries within 100 kb of fourier_ls's.
+Unconstrained/min5000 columns from `results-dp-genome-combined/`.
+
+| chr | K | fourier_ls | unconstrained | min5000 | max30000 | min5000_max30000 | near (max / min+max) | DP peak GiB |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 133 | 35,900 | 0.572 | 2.13 | 0.919 | 2.18 | 20 / 24 | 2.90 |
+| 2 | 144 | 17,707 | 0.725 | 2.61 | 1.01 | 2.62 | 42 / 45 | 3.19 |
+| 3 | 122 | 88,501 | 0.510 | 2.29 | 3.40 | 4.61 | 31 / 30 | 2.46 |
+| 4 | 122 | 92,334 | 0.996 | 2.99 | 1.60 | 3.05 | 26 / 33 | 2.30 |
+| 5 | 110 | 28,813 | 0.536 | 1.73 | 1.65 | 2.59 | 25 / 31 | 2.12 |
+| 6 | 112 | 85,994 | 0.515 | 3.62 | 71.4 | 73.2 | 31 / 26 | 2.11 |
+| 7 | 99 | 75,843 | 0.587 | 2.74 | 4.02 | 5.81 | 20 / 20 | 1.82 |
+| 8 | 94 | 57,063 | 0.595 | 1.84 | 1.83 | 2.79 | 23 / 26 | 1.65 |
+| 9 | 74 | 62,526 | 0.264 | 0.897 | 0.370 | 0.897 | 21 / 18 | 1.20 |
+| 10 | 85 | 3,807 | 0.226 | 0.859 | 0.434 | 0.986 | 18 / 18 | 1.45 |
+| 11 | 84 | 388,461 | 0.371 | 1.41 | 17,659 | 17,660 | 15 / 16 | 1.52 |
+| 12 | 82 | 33,224 | 0.330 | 1.04 | 57.5 | 58.1 | 18 / 23 | 1.40 |
+| 13 | 62 | 27,116 | 0.126 | 0.802 | 0.821 | 1.28 | 20 / 17 | 0.95 |
+| 14 | 56 | 12.6 | 0.257 | 0.856 | 0.331 | 0.856 | 13 / 18 | 0.90 |
+| 15 | 50 | 4,055 | 0.0916 | 0.404 | 0.348 | 0.585 | 8 / 14 | 0.80 |
+| 16 | 54 | 2,260 | 0.192 | 0.699 | 0.219 | 0.699 | 6 / 10 | 0.90 |
+| 17 | 47 | 11,046 | 0.147 | 0.370 | 0.240 | 0.425 | 12 / 12 | 0.76 |
+| 18 | 48 | 6,577 | 0.122 | 0.347 | 0.164 | 0.351 | 10 / 11 | 0.71 |
+| 19 | 39 | 17,766 | 0.201 | 0.674 | 0.587 | 0.912 | 10 / 10 | 0.67 |
+| 20 | 38 | 22,176 | 0.0525 | 0.173 | 0.0835 | 0.173 | 6 / 9 | 0.62 |
+| 21 | 24 | 1.43 | 0.0315 | 0.110 | 0.0336 | 0.124 | 6 / 4 | 0.47 |
+| 22 | 24 | 503 | 0.0365 | 0.152 | 0.0396 | 0.152 | 2 / 5 | 0.51 |
+
+DP wall time per arm 34–570 s (6 chromosomes at once, shared node). Costliest
+capped boundaries (max30000): chr11 49,508,044 (16,670; 902 pairs r² > 0.5;
+max 0.958) and 56,471,270 (991); chr6 29,603,632 (40.3) and 57,368,615
+(27.5); chr12 39,626,790 (56.8). The uncapped DP's blocks there: chr11
+44,786,948–60,535,939; chr6 24,951,300–36,765,899 and 52,050,019–71,609,229.
+
+All `dp_maxsize_compare.py summarize` checks passed (size limits respected,
+decompositions sum to the costs to < 1e-9, K matches the reference run). All
+22 per-chromosome BEDs are byte-identical to 4144223/4144262; the
+published-block comparison gives the recorded chr8–12 recalls.
