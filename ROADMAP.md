@@ -31,8 +31,10 @@ so memory and compute stay bounded on whole chromosomes.
   per chromosome instead of 26-316 GiB, with bitwise-identical results.
 - Max-block-size arms run: a 30,000-SNP cap keeps blocks in fourier_ls's
   size range for a median 15% more cost, but forces costly cuts through
-  long-range LD on chr11, chr6 and chr12. To do: pick how to cap around
-  long-range LD (exempt known regions, bp cap, or accept), then the PR.
+  long-range LD on chr11, chr6 and chr12. A 5 Mb bp cap is far worse
+  (block width includes centromere gaps, so cuts land at their edges). To
+  do: exempt known long-range-LD regions from the SNP cap or accept it, then
+  the PR.
 
 ### Whole-genome runtime benchmark (`dp-ld-splitter` branch)
 

@@ -1,4 +1,4 @@
-# DP splitter genome-wide comparison — log (2026-11-22 to 2026-12-01)
+# DP splitter genome-wide comparison — log (2026-11-22 to 2026-12-02)
 
 Raw log behind
 [`notes/findings/dp-splitter-genome-comparison.md`](../findings/dp-splitter-genome-comparison.md).
@@ -9,13 +9,15 @@ Raw log behind
   `CHROMS`, `DP_JOBS`, `SNAKEFILE_REF` env), `dp_metric_verify.{sh,py}`,
   `dp_stream_validate.sh` + `dp_stream_compare.py` (streaming DP vs
   4144262), `dp_maxsize_eur.sh` + `dp_maxsize_compare.py` (max-block-size
-  arms through the streaming DP, decomposition from one streamed pass),
+  arms through the streaming DP, decomposition from one streamed pass;
+  bp arms via `--arm NAME:MIN:MAX:MAXBP:MINBP`), `dp_bpcap_eur.sh` (bp-cap
+  arms, `ARMS` env),
   `dp_stream.patch` (the streaming change before it was committed as
   7b18563; sha256 prefix aec72e29de41).
 - **Raw results**: `results-dp-probe-4144157/`, `results-dp-smoke-4144205/`,
   `results-dp-genome-4144223/`, `results-dp-verify-4144261/`,
   `results-dp-genome-4144262/`, `results-dp-stream-4157993/`,
-  `results-dp-maxsize-4158015/`, and the merged
+  `results-dp-maxsize-4158015/`, `results-dp-bpcap-4164911/`, and the merged
   `results-dp-genome-combined/` (`SOURCES.txt` says which run each chromosome
   came from).
 - **Refs**: 9af9fbb (`dp-ld-splitter` after the rebase onto v0.5.3 and the
@@ -23,7 +25,8 @@ Raw log behind
   4144261/4144262 (same library code, plus the runtime-benchmark download
   check), with `examples/ldetect_original/Snakefile` from
   `snakefile-download-check` 2a6b6d4 (PR #25). 4157993/4158015: 98e2899 +
-  `dp_stream.patch` (identical to the library code in 7b18563).
+  `dp_stream.patch` (identical to the library code in 7b18563). 4164911:
+  ff616f6.
 - **Nodes**: AMD EPYC 7763 (cbsubscb16) for the genome jobs, cbsubscb18 for
   the probe and verification. Shared nodes, so timings are indicative only.
 
@@ -41,6 +44,7 @@ Raw log behind
 | 4144262 | Rerun chr11, 6, 2, 14, 22, 21, `DP_JOBS=1`, with decomposition and crossing-r² diagnostics | ok, 2 h 50 m (pipeline 1 h 35 m, DP 1 h 14 m) |
 | 4157993 | Streaming DP validation: rebuild chr11, `find-minima --subset dp` on chr11 and chr21 (saved cache), min_size 1 and 5000 | exact match to 4144262 (all curve points, cut positions at K); 1 h 42 m |
 | 4158015 | Max-block-size arms `max30000`, `min5000_max30000`, all 22, streaming DP, `DP_JOBS=6`, 256 GB | ok, 5 h 44 m (pipeline 5 h 0 m, DP 41 m); chr7 VCF download failed `gzip -t` once (CRC error) and passed on retry |
+| 4164911 | bp-cap arms `maxbp5M`, `min5000_maxbp5M`, `minbp750k_maxbp5M`, all 22, streaming DP, `DP_JOBS=6` | ok, 4 h 48 m (pipeline 3 h 50 m, DP 55 m); chr15 VCF download failed `gzip -t` once (CRC error) and passed on retry |
 
 The 4144223 working tree, including the 337 GB covariance cache, was on node
 `/workdir` and removed at job end, which is why 4144262 rebuilt the caches.
@@ -208,3 +212,37 @@ All `dp_maxsize_compare.py summarize` checks passed (size limits respected,
 decompositions sum to the costs to < 1e-9, K matches the reference run). All
 22 per-chromosome BEDs are byte-identical to 4144223/4144262; the
 published-block comparison gives the recorded chr8–12 recalls.
+
+## bp cap (4164911)
+
+Arms with `max_size_bp` 5 Mb and no SNP cap. `widest` = widest candidate
+interval (bp); where it exceeds 5 Mb the cap was raised to it (chr1, 9, 16).
+Costs at fourier_ls's K; max30000 from 4158015.
+
+| chr | fourier_ls | max30000 | widest Mb (start) | maxbp5M | min5000_maxbp5M | minbp750k_maxbp5M | costliest maxbp5M cut (Mb: cost, pairs r² > 0.5) |
+|---:|---:|---:|---:|---:|---:|---:|---|
+| 1 | 35,900 | 0.919 | 21.11 (121.47) | 4,000 | no solution | 4,001 | 121.47: 3,722, 731 |
+| 2 | 17,707 | 1.01 | 3.08 (92.27) | 494 | 1,572 | 495 | 95.69: 458, 0 |
+| 3 | 88,501 | 3.40 | 3.02 (90.49) | 101 | 102 | 102 | 46.91: 50.0, 0 |
+| 4 | 92,334 | 1.60 | 3.05 (49.62) | 205 | 206 | 206 | 53.13: 140, 0 |
+| 5 | 28,813 | 1.65 | 3.04 (46.40) | 878 | 879 | 879 | 45.29: 877, 2 |
+| 6 | 85,994 | 71.4 | 3.11 (58.77) | 186 | 189 | 188 | 62.69: 125, 12 |
+| 7 | 75,843 | 4.02 | 3.02 (58.04) | 2,669 | 2,671 | 2,670 | 57.60: 2,639, 59 |
+| 8 | 57,063 | 1.83 | 3.08 (43.78) | 21,150 | 21,170 | 21,150 | 43.00: 15,940, 360 |
+| 9 | 62,526 | 0.370 | 18.39 (47.21) | 63,260 | no solution | 63,260 | 47.21: 62,910, 1,361 |
+| 10 | 3,807 | 0.434 | 3.36 (39.04) | 8,345 | 8,346 | 8,346 | 38.37: 8,245, 0 |
+| 11 | 388,461 | 17,659 | 3.14 (51.57) | 128,900 | 128,900 | 128,900 | 50.51: 122,100, 2,206 |
+| 12 | 33,224 | 57.5 | 3.03 (34.83) | 1,582 | 1,582 | 1,582 | 34.45: 894, 1 |
+| 13 | 27,116 | 0.821 | 0.17 (112.35) | 0.697 | 1.19 | 1.15 | 85.61: 0.27, 0 |
+| 14 | 12.6 | 0.331 | 0.15 (19.91) | 0.296 | 0.857 | 0.723 | 106.71: 0.03, 0 |
+| 15 | 4,055 | 0.348 | 0.54 (21.40) | 0.361 | 0.585 | 0.540 | 75.94: 0.22, 0 |
+| 16 | 2,260 | 0.219 | 11.21 (35.26) | 4,274 | no solution | 4,274 | 35.26: 4,171, 936 |
+| 17 | 11,046 | 0.240 | 3.05 (22.24) | 0.403 | 0.530 | 0.511 | 26.28: 0.10, 0 |
+| 18 | 6,577 | 0.164 | 3.18 (15.36) | 2.38 | 2.55 | 2.56 | 15.21: 2.22, 0 |
+| 19 | 17,766 | 0.587 | 3.15 (24.59) | 10.2 | 10.6 | 10.6 | 28.45: 9.34, 0 |
+| 20 | 22,176 | 0.0835 | 3.19 (26.31) | 238 | 238 | 238 | 26.04: 238, 0 |
+| 21 | 1.43 | 0.0336 | 3.21 (11.18) | 0.0457 | no solution | 0.107 | 15.86: 0.018, 0 |
+| 22 | 503 | 0.0396 | 0.18 (20.51) | 0.0365 | 0.153 | 0.134 | 27.18: 0.005, 0 |
+
+DP peak RSS 0.47–3.22 GiB; wall time per arm 32–486 s (6 chromosomes at
+once, shared node). All 22 per-chromosome BEDs byte-identical to 4158015.

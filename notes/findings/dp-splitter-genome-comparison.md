@@ -1,10 +1,10 @@
 # DP splitter vs fourier_ls, genome-wide EUR — findings
 
-**Findings summary (current as of 2026-12-01).** Distilled for human review.
+**Findings summary (current as of 2026-12-02).** Distilled for human review.
 Dated raw log with job IDs, scripts and the per-chromosome tables:
 [`notes/logs/dp-splitter-genome-comparison-2026-11.md`](../logs/dp-splitter-genome-comparison-2026-11.md).
 Branch `dp-ld-splitter`: comparison at 9af9fbb (rebased onto v0.5.3 `main`);
-streaming DP and the max-block-size arms at 7b18563.
+streaming DP and the SNP-cap arms at 7b18563, bp-cap arms at ff616f6.
 
 **Status: the memory blocker is fixed.** The DP gives far lower cost than
 fourier_ls, and the comparison is verified. It used to need 26–316 GiB per
@@ -12,7 +12,10 @@ chromosome; the streaming DP (7b18563) needs 0.45–3.2 GiB with bitwise-identic
 results (see [Memory](#memory)). A 30,000-SNP block cap keeps the DP's blocks
 in fourier_ls's size range at little cost on 19 chromosomes, but forces costly
 cuts through long-range LD on chr11, chr6 and chr12
-([Max block size](#max-block-size)).
+([Max block size](#max-block-size)). A 5 Mb bp cap instead is far worse
+(median 28× the SNP cap's cost, worse than fourier_ls on chr9 and chr10),
+because block width counts the centromere gaps
+([bp cap](#bp-cap-instead-of-a-snp-cap)).
 
 ## Setup
 
@@ -172,10 +175,53 @@ largest fourier_ls block) and `min5000_max30000` (5,000–30,000).
   decomposition sums back to its cost; block counts match the earlier run;
   the rebuilt pipeline reproduced all 22 per-chromosome BEDs byte for byte.
 
+### bp cap instead of a SNP cap
+
+Three arms with `--dp-max-size-bp 5000000` and no SNP cap, on all 22
+chromosomes (job 4164911): `maxbp5M` alone, `min5000_maxbp5M` (plus the
+5,000-SNP minimum) and `minbp750k_maxbp5M` (plus a 0.75 Mb minimum, half
+fourier_ls's 1.5 Mb median block). 5 Mb is above every 3 Mb hg19 centromere
+gap and 1.4× fourier_ls's largest block that spans no gap (3.66 Mb).
+
+A block's bp width runs from its first to its last SNP, so it includes any
+SNP-free gap inside it. On chr1, chr9 and chr16 a single candidate interval
+(heterochromatin) is wider than 5 Mb (21.1, 18.4, 11.2 Mb), which makes any
+5 Mb cap infeasible; there the cap was raised to that width.
+
+| | 30,000-SNP cap | 5 Mb | 0.75–5 Mb | min5000 + 5 Mb |
+|---|---:|---:|---:|---:|
+| Cost / fourier_ls, median per chromosome | 5.5e-5 | 0.026 | 0.029 | 0.0065 (18 chr) |
+| Worst chromosome | 0.046 (chr11) | 2.19 (chr10) | 2.19 | 2.19 |
+| Cost / 30,000-SNP cap, median per chromosome | 1 | 28× | 29× | 23× |
+| Block size, SNPs | 18–29,990 | 18–101,220 | 66–50,530 | 5,000–42,555 |
+| Block-size CV, median per chromosome | 0.88 | 0.92 | 0.53 | 0.52 |
+
+- **The cap forces cuts at centromere edges.** A block holding a 3 Mb gap
+  may extend only ~2 Mb beyond it in total, so cuts land in the
+  pericentromeric long-range LD. On 16 chromosomes 98–100% of the capped cost
+  is one to three such cuts: chr11 50.5 Mb (122,000; 2,206 pairs with
+  r² > 0.5), chr9 47.2 Mb (62,900, so chr9 equals fourier_ls), chr8 43.0 Mb
+  (15,900), chr10 38.4 Mb (8,245, 2.2× fourier_ls), chr16 35.3 Mb (4,171),
+  chr1 121.5 Mb (3,722), chr7 57.6 Mb (2,639).
+- **Cheap only where the gap does not matter:** the acrocentric chr13, 14,
+  15, 21 and 22 (gap at the chromosome end) and chr17, all 0.04–1.2, close to
+  the SNP cap.
+- **It does not bound SNP-dense blocks:** up to 101,220 SNPs (chr1).
+- **min5000 + 5 Mb has no solution on chr1, 9, 16 and 21**: a block holding a
+  sparse arm end or a heterochromatin gap cannot reach 5,000 SNPs within the
+  cap.
+- **Checks:** all size limits respected, decompositions sum to the costs,
+  block counts match the earlier runs, all 22 BEDs byte-identical to 4158015.
+
+So `--dp-max-size-bp` as implemented penalizes exactly the regions a cap
+should leave alone. A bp cap would only work if width skipped SNP-free gaps
+(e.g. summed inter-SNP spacing ignoring gaps above a threshold), a code
+change not made here.
+
 ## Next steps
 
-1. Decide how to cap block size around long-range LD: let blocks exceed the
-   cap only in known long-range-LD regions (centromeres, MHC), use a bp cap
-   (`--dp-max-size-bp`) instead of a SNP cap, or accept the cap and report
-   these few costly boundaries.
+1. Decide how to handle the 30,000-SNP cap around long-range LD: let blocks
+   exceed it only in known long-range-LD regions (centromeres, MHC), or keep
+   it and report the few costly boundaries (chr11, chr6, chr12). A bp cap
+   is ruled out unless its width ignores gaps.
 2. Then the `dp-ld-splitter` PR.
