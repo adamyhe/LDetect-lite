@@ -29,6 +29,7 @@ the ``fourier``/``uniform`` reproduction-testing story.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any, TypeVar
@@ -62,6 +63,17 @@ def _njit(fn: _F) -> _F:
     """Thin typed wrapper: numba ships no type stubs, so without this,
     mypy would see every `@_njit`-decorated function below as untyped."""
     return _numba_decorator(fn)  # type: ignore[no-any-return]
+
+
+# Without fastmath: the in-place suffix sums must add in exactly the order
+# np.cumsum does, so the weights reaching the DP are unchanged.
+_strict_numba_decorator = njit(nogil=True, cache=True)
+
+
+def _njit_strict(fn: _F) -> _F:
+    """`_njit` without fastmath, for loops whose summation order must not be
+    reassociated."""
+    return _strict_numba_decorator(fn)  # type: ignore[no-any-return]
 
 
 @dataclass(frozen=True)
@@ -101,14 +113,23 @@ def _block_starts(cuts: np.ndarray) -> np.ndarray:
     return starts
 
 
-def _suffix_matrix(W: np.ndarray) -> np.ndarray:
-    """L[i, j] = sum_{q=j}^{n_meta-1} W[i, q], with an all-zero sentinel column
-    at j == n_meta (a block ending at the last meta-node has nothing beyond it)."""
+@_njit_strict
+def _suffix_sums_inplace(W: np.ndarray) -> None:
+    """Overwrite the strict upper triangle of W with its row suffix sums,
+    L[i, j] = sum_{q=j}^{n_meta-1} W[i, q] for j > i, adding right to left
+    exactly as ``np.cumsum(W[:, ::-1], axis=1)[:, ::-1]`` does, without the
+    second n_meta x n_meta matrix that needs.
+
+    W must be strictly upper triangular (`_add_pairs_to_weights` only writes
+    a < b). The diagonal and lower triangle are left as they are: no block
+    cost uses them, and `_compute_E_inplace` stores the costs there.
+    """
     n_meta = W.shape[0]
-    L = np.zeros((n_meta, n_meta + 1), dtype=np.float64)
-    if n_meta > 0:
-        L[:, :n_meta] = np.cumsum(W[:, ::-1], axis=1)[:, ::-1]
-    return L
+    for i in range(n_meta):
+        running = 0.0
+        for j in range(n_meta - 1, i, -1):
+            running += W[i, j]
+            W[i, j] = running
 
 
 def _apply_max_r2_constraint(
@@ -150,8 +171,8 @@ def _apply_max_r2_constraint(
 
 
 @_njit
-def _compute_E(
-    L: np.ndarray,
+def _compute_E_inplace(
+    M: np.ndarray,
     starts: np.ndarray,
     cuts: np.ndarray,
     min_size: int,
@@ -161,47 +182,70 @@ def _compute_E(
     min_size_bp: int,
     max_size_bp: int,
 ) -> np.ndarray:
-    """`*_bp` constraints are physical-distance analogs of `min_size`/`max_size`
+    """Store the block costs, transposed, in the lower triangle of the buffer
+    whose strict upper triangle holds the suffix sums L (from
+    `_suffix_sums_inplace`): M[j, i] = E[i, j] = sum_{p=i}^{j} L[p, j + 1],
+    with L[:, n_meta] taken as zero, or inf if block [i, j] violates a size
+    limit.
+
+    E[i, j] only reads L[p, j + 1] with p <= j, which is strictly above the
+    diagonal, and is written at or below it, so no L value is overwritten.
+    Storing E transposed makes `_dp`'s inner loop over block starts read
+    contiguous memory instead of one row per element.
+
+    Only entries `first_row[j] <= i <= j` of row j are written; the rest must
+    not be read (`_dp` never does). They would be inf (infeasible).
+
+    `*_bp` constraints are physical-distance analogs of `min_size`/`max_size`
     (SNP counts): `start_bp`/`end_bp` are `starts`/`cuts` looked up in genomic
     bp position rather than loci-index space. Both size and bp-size grow
     monotonically as `i` decreases (the block only gets wider), so a single
     early-exit `break` on either one is still valid -- no need to check both
     before deciding to stop.
     """
-    n_meta = L.shape[0]
-    E = np.full((n_meta, n_meta), np.inf)
+    n_meta = M.shape[0]
+    first_row = np.zeros(n_meta, dtype=np.int64)
     for j in range(n_meta):
         running = 0.0
         end_real = cuts[j]
         end_bp_j = end_bp[j]
         for i in range(j, -1, -1):
-            running += L[i, j + 1]
+            if j + 1 < n_meta:
+                running += M[i, j + 1]
             size = end_real - starts[i] + 1
             bp_size = end_bp_j - start_bp[i]
             if size > max_size or bp_size > max_size_bp:
+                first_row[j] = i + 1
                 break
             if size >= min_size and bp_size >= min_size_bp:
-                E[i, j] = running
-    return E
+                M[j, i] = running
+            else:
+                M[j, i] = np.inf
+    return first_row
 
 
 @_njit
-def _dp(E: np.ndarray, max_k: int) -> tuple[np.ndarray, np.ndarray]:
-    n_meta = E.shape[0]
+def _dp(
+    ET: np.ndarray, first_row: np.ndarray, max_k: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """`ET[j, i]` is the block cost E[i, j], defined for
+    `first_row[j] <= i <= j` (infeasible outside)."""
+    n_meta = ET.shape[0]
     C = np.full((max_k + 1, n_meta), np.inf)
     best_start = np.full((max_k + 1, n_meta), -1, dtype=np.int64)
     for j in range(n_meta):
-        C[1, j] = E[0, j]
-        best_start[1, j] = 0
+        if first_row[j] == 0:
+            C[1, j] = ET[j, 0]
+            best_start[1, j] = 0
     for k in range(2, max_k + 1):
         for j in range(k - 1, n_meta):
             best_cost = np.inf
             best_i = -1
-            for i in range(k - 2, j):
+            for i in range(max(k - 2, first_row[j] - 1), j):
                 prev = C[k - 1, i]
                 if not np.isfinite(prev):
                     continue
-                e = E[i + 1, j]
+                e = ET[j, i + 1]
                 if not np.isfinite(e):
                     continue
                 cost = prev + e
@@ -316,10 +360,8 @@ def optimal_partitions(
     # searchsorted(cuts, searchsorted(loci, pos)) for pos in loci.
     W = np.zeros((cuts.shape[0], cuts.shape[0]), dtype=np.float64)
     _add_pairs_to_weights(W, loci[cuts], i_pos, j_pos, r2)
-    L = _suffix_matrix(W)
-    del W
     return _solve(
-        L, cuts, loci, min_size, max_size, max_k, min_size_bp, max_size_bp
+        W, cuts, loci, min_size, max_size, max_k, min_size_bp, max_size_bp
     )
 
 
@@ -343,7 +385,8 @@ def optimal_partitions_from_files(
     Never materializes the chromosome's pairs: one index-only pass reads loci
     and diagonals, then each partition's owned rows are normalized and added
     straight into the ``n_meta x n_meta`` weight matrix. Peak memory is one
-    row chunk plus the dense DP matrices (~2 * n_meta^2 float64), instead of
+    row chunk plus one n_meta x n_meta float64 matrix (W, reused for the
+    DP's suffix sums and block costs), instead of
     every pair (~150-215 bytes each through
     :func:`~ldetect_lite._util.covariance_array.load_chromosome_covariance`).
 
@@ -407,6 +450,7 @@ def optimal_partitions_from_files(
         loci, candidates(loci), region_start, region_end, high, max_r2
     )
     cut_pos = loci[cuts]
+    t_weights = time.perf_counter()
     while True:
         W = np.zeros((cut_pos.size, cut_pos.size), dtype=np.float64)
         loci_chunks = []
@@ -427,10 +471,12 @@ def optimal_partitions_from_files(
             break
         log_debug("dp: row loci changed the cut set; re-accumulating weights")
         cut_pos = loci[cuts]
-    L = _suffix_matrix(W)
-    del W
+    log_debug(
+        f"dp: weight pass {time.perf_counter() - t_weights:.1f} s "
+        f"(n_meta={cut_pos.size})"
+    )
     return _solve(
-        L, cuts, loci, min_size, max_size, max_k, min_size_bp, max_size_bp
+        W, cuts, loci, min_size, max_size, max_k, min_size_bp, max_size_bp
     )
 
 
@@ -515,7 +561,7 @@ def _add_pairs_to_weights(
 
 
 def _solve(
-    L: np.ndarray,
+    W: np.ndarray,
     cuts: np.ndarray,
     loci: np.ndarray,
     min_size: int,
@@ -524,6 +570,10 @@ def _solve(
     min_size_bp: int | None,
     max_size_bp: int | None,
 ) -> list[DPPartition]:
+    """Solve the DP from the strictly upper-triangular weight matrix W, which
+    is overwritten: its upper triangle becomes the suffix sums L and its lower
+    triangle the block costs E (transposed), so the solve needs one
+    n_meta x n_meta float64 matrix plus the (max_k + 1) x n_meta tables."""
     starts = _block_starts(cuts)
     n_meta = cuts.shape[0]
     max_k_eff = min(max_k, n_meta)
@@ -533,11 +583,20 @@ def _solve(
     min_size_bp_eff = 0 if min_size_bp is None else min_size_bp
     max_size_bp_eff = _NO_BP_LIMIT if max_size_bp is None else max_size_bp
 
-    E = _compute_E(
-        L, starts, cuts, min_size, max_size,
+    t0 = time.perf_counter()
+    _suffix_sums_inplace(W)
+    t1 = time.perf_counter()
+    first_row = _compute_E_inplace(
+        W, starts, cuts, min_size, max_size,
         start_bp, end_bp, min_size_bp_eff, max_size_bp_eff,
     )
-    C, best_start = _dp(E, max_k_eff)
+    t2 = time.perf_counter()
+    C, best_start = _dp(W, first_row, max_k_eff)
+    log_debug(
+        f"dp: suffix sums {t1 - t0:.1f} s, block costs {t2 - t1:.1f} s, "
+        f"recurrence {time.perf_counter() - t2:.1f} s (n_meta={n_meta}, "
+        f"max_k={max_k_eff})"
+    )
 
     results: list[DPPartition] = []
     for k in range(1, max_k_eff + 1):

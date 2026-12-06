@@ -29,6 +29,8 @@ so memory and compute stay bounded on whole chromosomes.
 - Memory fixed (7b18563): the DP streams its weight matrix from the
   partitions instead of loading the chromosome's covariance, 0.45-3.2 GiB
   per chromosome instead of 26-316 GiB, with bitwise-identical results.
+  Its suffix sums and block costs now reuse the weight matrix's buffer:
+  chr2, the largest, peaks at 2.0 GiB instead of 3.2.
 - Max-block-size arms run: a 30,000-SNP cap keeps blocks in fourier_ls's
   size range for a median 15% more cost, but forces costly cuts through
   long-range LD on chr11, chr6 and chr12. A 5 Mb bp cap is far worse

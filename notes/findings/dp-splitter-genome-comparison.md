@@ -1,15 +1,16 @@
 # DP splitter vs fourier_ls, genome-wide EUR — findings
 
-**Findings summary (current as of 2026-12-02).** Distilled for human review.
+**Findings summary (current as of 2026-12-04).** Distilled for human review.
 Dated raw log with job IDs, scripts and the per-chromosome tables:
 [`notes/logs/dp-splitter-genome-comparison-2026-11.md`](../logs/dp-splitter-genome-comparison-2026-11.md).
 Branch `dp-ld-splitter`: comparison at 9af9fbb (rebased onto v0.5.3 `main`);
-streaming DP and the SNP-cap arms at 7b18563, bp-cap arms at ff616f6.
+streaming DP and the SNP-cap arms at 7b18563, bp-cap arms at ff616f6,
+in-place DP matrices on top of fe0d5fe.
 
 **Status: the memory blocker is fixed.** The DP gives far lower cost than
 fourier_ls, and the comparison is verified. It used to need 26–316 GiB per
-chromosome; the streaming DP (7b18563) needs 0.45–3.2 GiB with bitwise-identical
-results (see [Memory](#memory)). A 30,000-SNP block cap keeps the DP's blocks
+chromosome; the streaming DP (7b18563) with in-place DP matrices needs at most
+2.0 GiB (chr2) with bitwise-identical results (see [Memory](#memory)). A 30,000-SNP block cap keeps the DP's blocks
 in fourier_ls's size range at little cost on 19 chromosomes, but forces costly
 cuts through long-range LD on chr11, chr6 and chr12
 ([Max block size](#max-block-size)). A 5 Mb bp cap instead is far worse
@@ -116,6 +117,7 @@ its cost. The DP places none there.
 | fourier_ls `ldetect run` (whole pipeline, 4 workers) | 2.0–9.2 GB; 40 GB on chr11 |
 | DP, whole-chromosome load (before 7b18563) | 26 GiB (chr21) – 316 GiB (chr11) |
 | DP, streaming (7b18563) | 0.45 GB (chr21) – 3.2 GiB (chr2) |
+| DP, streaming + in-place matrices | 0.45 GB (chr21) – 2.0 GiB (chr2; 1.4 GiB with the 30,000-SNP cap) |
 
 The old peak, about 150–215 bytes per covariance pair, came from
 `load_chromosome_covariance`: it kept the raw per-partition arrays alongside
@@ -132,12 +134,21 @@ before and the results are bitwise identical: on chr11 and chr21, at min_size
 1 and 5000, every point of the cost curve and the cut positions at
 fourier_ls's K match the whole-chromosome run (job 4157993). One arm of
 `find-minima --subset dp` now takes 28 s on chr21 and 265 s on chr11, against
-38 + 17 s and 558 + 207 s for load plus DP before. Peak memory is now the
-dense W/L/E matrices (chr2's is the largest), which is where step 3 of the
-original plan (computing block costs during the DP sweep,
-`notes/shrinkage_ld_optimized_dynamic_programming.md` §2) would help if it is
-ever needed. Reusing the pipeline's covariance cache for fourier_ls metrics
-(step 2) no longer matters for memory.
+38 + 17 s and 558 + 207 s for load plus DP before. Reusing the pipeline's
+covariance cache for fourier_ls metrics (step 2 of the original plan) no longer
+matters for memory.
+
+After streaming, the peak was the DP's own dense matrices: W, its suffix sums L
+and the block costs E, about 2.5 n_meta² float64 at once (chr2: n_meta 12,985,
+1.26 GiB each). They now share W's buffer: L overwrites W's upper triangle and
+E is stored transposed in the lower triangle. On chr2 (job 4172013) peak RSS
+fell from 3.2 to 2.0 GiB, 1.4 GiB with the 30,000-SNP cap, and the recurrence
+got faster (97 → 44 s; 102 → 3.8 s capped), with output identical to the
+previous code on chr2 and chr21 under all three arms. What is left is one
+n_meta² matrix plus the ~0.45 GiB process baseline. Packing W's triangles
+would halve the matrix again, worth it only if n_meta grows (denser panels or
+narrower candidate filters). The fourier_ls `ldetect run` (up to 40 GB on
+chr11) now uses more memory than the DP.
 
 ## Max block size
 

@@ -323,6 +323,84 @@ def test_add_pairs_to_weights_is_chunk_invariant() -> None:
     np.testing.assert_array_equal(chunked, whole)
 
 
+def _reference_block_costs(
+    W: np.ndarray,
+    starts: np.ndarray,
+    cuts: np.ndarray,
+    min_size: int,
+    max_size: int,
+    start_bp: np.ndarray,
+    end_bp: np.ndarray,
+    min_size_bp: int,
+    max_size_bp: int,
+) -> np.ndarray:
+    """The two-matrix computation the in-place one replaced: L from
+    np.cumsum with a zero sentinel column, then E in a separate inf matrix."""
+    n = W.shape[0]
+    L = np.zeros((n, n + 1))
+    L[:, :n] = np.cumsum(W[:, ::-1], axis=1)[:, ::-1]
+    E = np.full((n, n), np.inf)
+    for j in range(n):
+        running = 0.0
+        for i in range(j, -1, -1):
+            running += L[i, j + 1]
+            size = cuts[j] - starts[i] + 1
+            bp_size = end_bp[j] - start_bp[i]
+            if size > max_size or bp_size > max_size_bp:
+                break
+            if size >= min_size and bp_size >= min_size_bp:
+                E[i, j] = running
+    return E
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [
+        (1, 10**9, 0, 2_000_000_000),
+        (4, 10**9, 0, 2_000_000_000),
+        (1, 40, 0, 2_000_000_000),
+        (3, 60, 2_000, 30_000),
+    ],
+)
+def test_inplace_block_costs_match_two_matrix_computation(limits) -> None:
+    from ldetect_lite.dp_split import (
+        _block_starts,
+        _compute_E_inplace,
+        _suffix_sums_inplace,
+    )
+
+    min_size, max_size, min_size_bp, max_size_bp = limits
+    rng = np.random.default_rng(11)
+    n = 37
+    cuts = np.sort(rng.choice(np.arange(200), n, replace=False)).astype(np.int64)
+    cuts[-1] = 199
+    starts = _block_starts(cuts)
+    loci = np.cumsum(rng.integers(50, 900, 200)).astype(np.int64)
+    start_bp, end_bp = loci[starts], loci[cuts]
+    # Upper-triangular like the accumulated weights, with exact zeros mixed in.
+    W = np.triu(rng.random((n, n)) * (rng.random((n, n)) > 0.3))
+    expected = _reference_block_costs(
+        W, starts, cuts, min_size, max_size, start_bp, end_bp,
+        min_size_bp, max_size_bp,
+    )
+    M = W.copy()
+    _suffix_sums_inplace(M)
+    first_row = _compute_E_inplace(
+        M, starts, cuts, min_size, max_size, start_bp, end_bp,
+        min_size_bp, max_size_bp,
+    )
+    # E is stored transposed (M[j, i] = E[i, j]): bitwise equal where
+    # defined; everything outside is infeasible.
+    i, j = np.indices(M.shape)
+    defined = (i <= j) & (i >= first_row[None, :])
+    np.testing.assert_array_equal(M.T[defined], expected[defined])
+    assert np.all(np.isinf(expected[~defined]))
+    # The suffix sums above the diagonal are untouched by the cost pass.
+    L = np.cumsum(W[:, ::-1], axis=1)[:, ::-1]
+    above = i < j
+    np.testing.assert_array_equal(M[above], L[above])
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [

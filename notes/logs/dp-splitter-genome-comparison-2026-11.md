@@ -44,6 +44,10 @@ Raw log behind
 | 4144262 | Rerun chr11, 6, 2, 14, 22, 21, `DP_JOBS=1`, with decomposition and crossing-r² diagnostics | ok, 2 h 50 m (pipeline 1 h 35 m, DP 1 h 14 m) |
 | 4157993 | Streaming DP validation: rebuild chr11, `find-minima --subset dp` on chr11 and chr21 (saved cache), min_size 1 and 5000 | exact match to 4144262 (all curve points, cut positions at K); 1 h 42 m |
 | 4158015 | Max-block-size arms `max30000`, `min5000_max30000`, all 22, streaming DP, `DP_JOBS=6`, 256 GB | ok, 5 h 44 m (pipeline 5 h 0 m, DP 41 m); chr7 VCF download failed `gzip -t` once (CRC error) and passed on retry |
+| 4171406 | In-place DP matrices v1 (E in place, untransposed, unused entries filled with inf): old fe0d5fe vs new, chr21 (cache) and chr2 (rebuilt), min_size 1 / 5000 / max_size 30000 | output identical; chr2 peak 3.25 → 1.97 GiB, but chr2 wall 6:28-6:52 → 9:05-10:37; 4 h 05 m |
+| 4171409 | v2: no inf fill, `_dp` loop bounded by first feasible row | output identical; chr2 uncapped/min5000 still 6:27 → 8:59, capped 6:23 → 4:55; 2 h 01 m |
+| 4171610 | Per-phase timings, chr2 uncapped alternating new, old, new, old | slowdown entirely in the recurrence: 226-228 s vs 85-87 s; weight pass equal; 3 h 26 m |
+| 4172013 | v3: E stored transposed in W's lower triangle; same three arms on chr21 and chr2, chr2 uncapped alternated | all output identical, reference curves match; recurrence 97 → 44 s; 4 h 47 m |
 | 4164911 | bp-cap arms `maxbp5M`, `min5000_maxbp5M`, `minbp750k_maxbp5M`, all 22, streaming DP, `DP_JOBS=6` | ok, 4 h 48 m (pipeline 3 h 50 m, DP 55 m); chr15 VCF download failed `gzip -t` once (CRC error) and passed on retry |
 
 The 4144223 working tree, including the 337 GB covariance cache, was on node
@@ -246,3 +250,44 @@ Costs at fourier_ls's K; max30000 from 4158015.
 
 DP peak RSS 0.47–3.22 GiB; wall time per arm 32–486 s (6 chromosomes at
 once, shared node). All 22 per-chromosome BEDs byte-identical to 4158015.
+
+## In-place DP matrices (4171406, 4171409, 4171610, 4172013)
+
+Old = fe0d5fe (4171610 and 4172013: plus only the per-phase `log_debug`
+timing lines, `ldetect-bench/dpbench/dp_split_old_timed.py`); new = fe0d5fe +
+`ldetect-bench/dp_inplace.patch`. All on cbsubscb16, `find-minima --subset dp
+--workers 4`, chr2 rebuilt in each job (the cache is on node `/workdir`),
+chr21 from `ldetect-bench/eur-chr21-cache`. Scripts:
+`ldetect-bench/dp_inplace_validate.sh` (4171406, 4171409),
+`ldetect-bench/dp_inplace_timing.sh` (4171610, 4172013).
+
+Final version (4172013), chr2, n_meta 12,985; weight pass 292-355 s in every
+run:
+
+| arm | version | wall | peak RSS | suffix + costs | recurrence |
+|---|---|---:|---:|---:|---:|
+| min_size 1 | new (×2) | 5:43, 5:50 | 1.97, 2.00 GiB | 1.3 s | 43.9 s |
+| min_size 1 | old (×2) | 6:39, 6:40 | 3.21, 3.26 GiB | 1.6 s | 96.8-97.1 s |
+| min_size 5000 | new | 6:49 | 1.94 GiB | 1.5 s | 46.0 s |
+| min_size 5000 | old | 7:22 | 3.19 GiB | 1.7 s | 102.8 s |
+| max_size 30000 | new | 5:28 | 1.39 GiB | 0.4 s | 3.8 s |
+| max_size 30000 | old | 6:48 | 3.22 GiB | 1.2 s | 102.1 s |
+
+chr21 (n_meta 2,167): 30-32 s and 0.43-0.47 GiB for both, recurrence 0.3-1.0 s
+new vs 1.4-1.9 s old. The first new run on a node takes ~30 s longer (numba
+compiles the changed functions into its cache).
+
+Old vs new `dp` output identical on all six chromosome/arm pairs (chr2
+uncapped: all four runs); min_size 1 and 5000 match
+`results-dp-genome-combined` at every curve point and at fourier_ls's K.
+
+Why the earlier versions were slow. v1 wrote E in place without transposing
+and filled the unused entries with inf, one column at a time; v2 dropped the
+fill. Both kept the old recurrence, which reads `E[i + 1, j]` down a column.
+In 4171610 that took 226-228 s on the reused buffer against 85-87 s on the
+old freshly allocated E, though a synthetic chr2-sized W showed 83 vs 86 s
+(`ldetect-bench/dpbench/bench.py`). The cause on the real buffer was not
+pinned down; likely page placement after the sparse `np.add.at` weight pass
+(TLB misses with one row per read). Storing E transposed makes the reads
+contiguous and the recurrence 2.2× faster than the old code.
+
