@@ -65,8 +65,8 @@ Options:
 - `--ld-kernel {bitpacked,uint8}` — compact covariance pair-count backend (default: `bitpacked`). `bitpacked` uses packed haplotypes and popcounts. `uint8` keeps the older array-sum backend available for reference and diagnostics; use it when requesting `--covariance-cache full`.
 - `--n-snps-bw-bpoints N` — target mean number of SNPs between consecutive breakpoints; controls block granularity (default: 10000, following Berisa & Pickrell 2016). The target breakpoint count is `ceil(n_snps / N - 1)`. Mutually exclusive with `--n-bpoints`.
 - `--n-bpoints N` — directly specify the number of breakpoints, bypassing the `--n-snps-bw-bpoints` formula; useful when replicating a published analysis with a known block count
-- `--subset {fourier,fourier_ls,uniform,uniform_ls}` — which of the four breakpoint sets to write to the BED file (default: `fourier_ls`; see `docs/pipeline-steps.md` step 4)
-- `--all-breakpoint-subsets` — compute all four breakpoint sets in the JSON output. By default, `run` computes only the requested `--subset` and its dependencies to avoid unused local-search work.
+- `--subset {fourier,fourier_ls,uniform,uniform_ls,dp}` — which breakpoint set to write to the BED file (default: `fourier_ls`; see `docs/pipeline-steps.md` step 4). `dp` is the exact-optimal splitter described [below](#exact-dp-block-splitter-dp-subset) and needs `--dp-n-block`.
+- `--all-breakpoint-subsets` — compute all four LDetect breakpoint sets in the JSON output (plus `dp` when `--subset dp`). By default, `run` computes only the requested `--subset` and its dependencies to avoid unused local-search work.
 - `--workers N` — parallel workers for the pipeline (default: 1); set to the number of available cores to speed up covariance calculation (step 2) and, unless overridden below, matrix-to-vector, local search, and metric scoring as well
 - `--matrix-workers N` — override parallel workers for matrix-to-vector partition processing (default: inherit `--workers`)
 - `--local-search-workers N` — override parallel workers for local search (default: inherit `--workers`). Higher values can multiply RAM use because each worker loads its own covariance window.
@@ -76,8 +76,34 @@ Options:
 - `--filter-workers N` — minimum Numba threads for adaptive single-filter convolutions during the Step 4 filter-width search (default: 1)
 - `--generate-ld-neighborhood-plot` — write a left/across/right LD-separation box plot alongside the BED output: r² distributions sampled from the covariance cache around every computed breakpoint, comparing LD within each neighboring window against pairs that cross it. A useful set of breakpoints should show lower "across" LD than "left"/"right" neighborhood LD. Self-contained sanity check — needs no reference BED. Written to `{output-dir}/{chromosome}-ld-neighborhood.svg`.
 - `--ld-neighborhood-window-bp BP` — window size on each side of a breakpoint sampled for `--generate-ld-neighborhood-plot` (default: 500000)
+- `--dp-n-block K` — required with `--subset dp`: which block count's solution to write to the BED file
+- `--dp-min-size N` / `--dp-max-size N` — minimum / maximum SNPs per `dp` block (defaults: 1 / no limit)
+- `--dp-min-size-bp BP` / `--dp-max-size-bp BP` — minimum / maximum physical width per `dp` block (defaults: no limit). A block must satisfy both the SNP and the bp limits. Width is measured from the block's first to its last SNP, so it includes SNP-free gaps such as centromeres; a bp cap narrower than a chromosome's widest gap has no solution.
+- `--dp-max-k N` — solve `dp` for every block count from 1 up to N in one pass (default: 500)
+- `--dp-candidate-mode {filter,all}` — `filter` (default) allows `dp` cuts only at the local minima of a small fixed-width Hann filter (`--dp-candidate-width`); `all` allows a cut at every SNP, which is exact over every position but only feasible on small regions (memory grows with the square of the candidate count)
+- `--dp-candidate-width N` — half-width of the candidate filter for `--dp-candidate-mode filter` (default: 25). Independent of the filter width the `fourier` search finds; smaller widths give more candidates.
+- `--dp-thr-r2 FLOAT` — ignore pairs with r² below this in the `dp` objective (default: 0.0)
+- `--dp-max-r2 FLOAT` — forbid any `dp` cut that would separate a pair with r² above this (default: 1.0, no constraint)
 
 `ldetect` manages native BLAS/OpenMP/NumExpr/Numba thread caps at CLI startup, before importing numpy/scipy/numba-backed pipeline modules, so `--workers` controls process-level parallelism without multiplying into hidden native thread pools. The default process-parallel stages pin BLAS/OpenMP-style pools to one thread. Step 4's adaptive filter-width search gets its own within-call threading via `--filter-workers`, implemented as a row-chunked `ThreadPoolExecutor` rather than Numba `prange` (see `docs/optimizations.md` #15 for why).
+
+### Exact DP block splitter (`dp` subset)
+
+`fourier_ls` reaches LDetect's objective — the sum of r² over SNP pairs that fall in different blocks — by local search around Fourier-filter minima. The `dp` subset minimizes the same objective exactly, for every block count from 1 to `--dp-max-k` in one dynamic-programming pass, following Privé (2022, `snp_ldsplit()`). Cuts are restricted to the minima of a small Hann filter (`--dp-candidate-width`), about one candidate per 110 SNPs on 1000 Genomes EUR.
+
+```bash
+ldetect run \
+  --genetic-map chr2.interpolated_genetic_map.gz \
+  --reference-panel 1000G.chr2.gt.bcf \
+  --individuals eurinds.txt \
+  --chromosome chr2 \
+  --subset dp --dp-n-block 144 \
+  --output-dir results/chr2/
+```
+
+The breakpoint JSON's `dp` entry lists every solved block count with its cost and breakpoints (`candidates: [{n_block, cost, loci}]`), so another K can be written later with `ldetect extract-bpoints --subset dp --dp-n-block K` without rerunning. To match `fourier_ls`'s granularity, use its block count: the target breakpoint count plus one (`Target breakpoints` in the log).
+
+At `fourier_ls`'s block count, `dp`'s cost is a median 1e-5 of `fourier_ls`'s across the EUR autosomes, but its blocks are much less even (18 to 155,722 SNPs on EUR). `--dp-min-size` and `--dp-max-size` bound them. With `--dp-min-size 5000 --dp-max-size 30000`, blocks stay within 5,000–30,000 SNPs (block-size CV 0.53, against `fourier_ls`'s 0.34) at a median 15% more cost than the minimum alone, still about 1e-4 of `fourier_ls`'s. The cap does force cuts through long-range LD that the uncapped DP keeps whole (near the chr11, chr6 and chr12 centromeres and in the MHC). The DP streams the covariance partitions into an n_candidates² matrix, so peak memory is about 2 GiB for EUR chr2 and its run time is a few minutes per chromosome. See `notes/findings/dp-splitter-genome-comparison.md`.
 
 Each of the five stages (partition, covariance, matrix-to-vector, find-minima, extract-bpoints) can also be run individually, along with a `covariance-summary` inspection utility — see `docs/pipeline-steps.md`.
 
@@ -115,7 +141,7 @@ The pipeline detects LD block boundaries by finding local minima in a smoothed d
 4. **Find minima** — binary search for optimal Hanning-window filter width; `scipy.signal.argrelextrema` finds local minima; local search refines each breakpoint using sum of squared inter-block correlations as the quality metric
 5. **Extract** — chosen breakpoint set written as BED
 
-The available breakpoint sets are `fourier` and `uniform` (raw minima from Fourier-filtered and uniformly-spaced candidates), plus `fourier_ls` and `uniform_ls` (after local search refinement). `fourier_ls` is the recommended output.
+The available breakpoint sets are `fourier` and `uniform` (raw minima from Fourier-filtered and uniformly-spaced candidates), plus `fourier_ls` and `uniform_ls` (after local search refinement). `fourier_ls` is the recommended output for LDetect-style blocks. `dp` replaces step 4's search and refinement with an exact minimization of the same metric over dense filter-minima candidates (see [Exact DP block splitter](#exact-dp-block-splitter-dp-subset)).
 
 ## Known limitations
 

@@ -22,9 +22,21 @@ so memory and compute stay bounded on whole chromosomes.
   branch. It describes running the DP directly on the sparse
   shrinkage-correlation pairs in the compact covariance cache, with interval
   scores generated during the sweep instead of stored.
-- To merge: the branch forked from v0.5.1, so it needs rebasing onto the
-  v0.5.3 Step 2/Step 4 changes (`pipeline.py` and `cmd_run.py` both changed),
-  then a genome-scale run comparing DP blocks with `fourier_ls`.
+- Rebased onto v0.5.3 and compared with `fourier_ls` on all 22 EUR
+  autosomes (`notes/findings/dp-splitter-genome-comparison.md`): at
+  fourier_ls's block count the DP's cost is ~1e-5 of fourier_ls's, verified
+  independently, but its blocks are far less even.
+- Memory fixed (7b18563): the DP streams its weight matrix from the
+  partitions instead of loading the chromosome's covariance, 0.45-3.2 GiB
+  per chromosome instead of 26-316 GiB, with bitwise-identical results.
+  Its suffix sums and block costs now reuse the weight matrix's buffer:
+  chr2, the largest, peaks at 2.0 GiB instead of 3.2.
+- Max-block-size arms run: a 30,000-SNP cap keeps blocks in fourier_ls's
+  size range for a median 15% more cost, but forces costly cuts through
+  long-range LD on chr11, chr6 and chr12. A 5 Mb bp cap is far worse
+  (block width includes centromere gaps, so cuts land at their edges). To
+  do: exempt known long-range-LD regions from the SNP cap or accept it, then
+  the PR.
 
 ### Whole-genome runtime benchmark (`dp-ld-splitter` branch)
 

@@ -55,6 +55,16 @@ details and measurements for each optimization are in
   `filter_vcf` inflate error.
 
 ### Added
+- `dp` breakpoint subset (`--subset dp`, `dp-ld-splitter` branch): the
+  exact-optimal partition for LDetect's sum(r²) objective at every block count
+  up to `--dp-max-k`, over Hann-filter-minima candidate cuts, with SNP-count
+  and bp block-size limits. The DP streams its weight matrix from the
+  covariance partitions instead of loading the chromosome's covariance, and
+  its suffix sums and block costs reuse the weight matrix's buffer: on the
+  EUR autosomes peak memory is at most 2.0 GiB per chromosome (chr2;
+  previously 26-316 GiB), with bitwise-identical breakpoints and costs on
+  chr2, chr11 and chr21. Genome-wide comparison with `fourier_ls`:
+  `notes/findings/dp-splitter-genome-comparison.md`.
 - `examples/ldetect_example/scripts/benchmark_legacy_covariance.py` times
   ldetect-lite on both `.vcf.gz` and GT-only BCF, plus the one-time
   conversion (`--no-bcf` to skip).
