@@ -123,7 +123,8 @@ Arguments:
 - `--filter-window {symmetric,scipy-periodic}` — Hanning window mode for breakpoint filtering. `symmetric` uses `np.hanning` and is the default: it's the formula Berisa & Pickrell (2016) specify in their own supplement (`sin²(πn/(N-1))`, the denominator-`N-1`, symmetric-not-periodic form), and it's required to reproduce populations whose published reference blocks were generated under scipy <1.1, where periodic odd-length windows were bit-identical to symmetric ones. `scipy-periodic` matches modern SciPy's periodic Hann window (`scipy.signal.get_window(..., fftbins=True)`); it's needed for modern-scipy-era reproductions (e.g. MacDonald et al. 2022). See `notes/findings/ldetect-original-reproduction.md`.
 - `--filter-workers N` — minimum Numba threads for adaptive single-filter convolutions (default: 1). Trackback keeps candidate-width threading and forces each candidate filter to one Numba thread to avoid nested parallelism.
 - `--high-precision` — use 50-digit Decimal arithmetic for local search and metric comparisons instead of the default float path (slower)
-- `--subset {fourier,fourier_ls,uniform,uniform_ls}` — breakpoint subset to compute; repeat to compute multiple subsets. If omitted, all subsets are computed.
+- `--subset {fourier,fourier_ls,uniform,uniform_ls,dp}` — breakpoint subset to compute; repeat to compute multiple subsets. If omitted, the four LDetect subsets are computed; `dp` must be requested explicitly.
+- `--dp-min-size`, `--dp-max-size`, `--dp-min-size-bp`, `--dp-max-size-bp`, `--dp-max-k`, `--dp-candidate-mode`, `--dp-candidate-width`, `--dp-thr-r2`, `--dp-max-r2` — options for the `dp` subset, as for `ldetect run` (see the README's [Exact DP block splitter](../README.md#exact-dp-block-splitter-dp-subset)). The JSON's `dp` entry holds every solved block count (`candidates: [{n_block, cost, loci}]`) and the size limits used.
 
 ---
 
@@ -164,5 +165,6 @@ Reads the chosen breakpoint set from the step 4 JSON and writes a 3-column BED f
 
 Arguments:
 - `--breakpoints PATH` — JSON file from step 4
-- `--subset {fourier,fourier_ls,uniform,uniform_ls}` — which breakpoint set to extract (`fourier_ls` recommended)
+- `--subset {fourier,fourier_ls,uniform,uniform_ls,dp}` — which breakpoint set to extract (`fourier_ls` recommended)
+- `--dp-n-block K` — required with `--subset dp`: which block count's solution to extract
 - `--output PATH` — output BED file; writes to stdout if omitted
