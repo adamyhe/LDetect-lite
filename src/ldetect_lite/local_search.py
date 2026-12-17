@@ -357,6 +357,7 @@ class LocalSearchHDF5Partition:
     loci: np.ndarray
     diag_pos: np.ndarray
     diag_val: np.ndarray
+    owned_only: bool = False
 
 
 _HDF5ReaderPool = dict[tuple[str, int, int], HDF5CovariancePartitionReader]
@@ -479,14 +480,21 @@ def local_search_hdf5_partition(
     path = store.partition_path(name, start, end)
     with open_covariance_reader(path, start, end) as reader:
         diag_pos, diag_val = reader.read_diagonal()
+        owned_only = reader.owned_only
+        row_loci = reader.read_loci()
+        if owned_only:
+            loci = np.union1d(row_loci, diag_pos.astype(np.int64, copy=False))
+        else:
+            loci = row_loci
         return LocalSearchHDF5Partition(
             start=start,
             end=end,
             path=path,
             source_row_count=reader.row_count,
-            loci=reader.read_loci(),
+            loci=loci,
             diag_pos=diag_pos,
             diag_val=diag_val,
+            owned_only=owned_only,
         )
 
 
@@ -881,7 +889,10 @@ def _add_hdf5_segment_values(
     if lo_min > lo_max:
         return
     diag_index = _PositionIndex(diag_pos)
-    first_seen_pairs = _FirstSeenPairFilter()
+    need_dedup = len(active_partitions) > 1 and not all(
+        p.owned_only for p in active_partitions
+    )
+    first_seen_pairs = _FirstSeenPairFilter() if need_dedup else None
     if stats is not None and readers_by_partition is not None:
         stats.hdf5_reader_reuse_count += len(active_partitions)
     if stats is not None:
@@ -894,12 +905,14 @@ def _add_hdf5_segment_values(
     # ``later_min_lo[j]`` before reading it, so kept-pair memory tracks
     # partition overlaps, not the whole segment.
     later_min_lo = [_NO_LATER_LO] * (len(active_partitions) + 1)
-    for index in range(len(active_partitions) - 1, -1, -1):
-        loci = active_partitions[index].loci
-        first = int(loci[0]) if loci.size else _NO_LATER_LO
-        later_min_lo[index] = min(first, later_min_lo[index + 1])
+    if need_dedup:
+        for index in range(len(active_partitions) - 1, -1, -1):
+            loci = active_partitions[index].loci
+            first = int(loci[0]) if loci.size else _NO_LATER_LO
+            later_min_lo[index] = min(first, later_min_lo[index + 1])
     for partition_index, partition in enumerate(active_partitions):
-        first_seen_pairs.forget_below(later_min_lo[partition_index])
+        if first_seen_pairs is not None:
+            first_seen_pairs.forget_below(later_min_lo[partition_index])
         chunk_iter = _iter_hdf5_canonical_segment_rows(
             [partition],
             active_min_lo,
@@ -946,25 +959,26 @@ def _add_hdf5_segment_values(
                 row_hi = chunk.hi[eligible]
                 row_shrink = chunk.shrink_ld[eligible]
 
-            dedup_start = time.perf_counter()
-            first_seen = first_seen_pairs.mask(
-                row_lo,
-                row_hi,
-                remember_from=later_min_lo[partition_index + 1],
-                sorted_input=True,
-            )
-            if stats is not None:
-                stats.dedup_seconds += time.perf_counter() - dedup_start
-            if first_seen is not None:
-                kept_count = int(np.count_nonzero(first_seen))
+            if first_seen_pairs is not None:
+                dedup_start = time.perf_counter()
+                first_seen = first_seen_pairs.mask(
+                    row_lo,
+                    row_hi,
+                    remember_from=later_min_lo[partition_index + 1],
+                    sorted_input=True,
+                )
                 if stats is not None:
-                    stats.duplicate_rows_skipped += int(row_lo.size - kept_count)
-                if kept_count == 0:
-                    continue
-                if kept_count < row_lo.size:
-                    row_lo = row_lo[first_seen]
-                    row_hi = row_hi[first_seen]
-                    row_shrink = row_shrink[first_seen]
+                    stats.dedup_seconds += time.perf_counter() - dedup_start
+                if first_seen is not None:
+                    kept_count = int(np.count_nonzero(first_seen))
+                    if stats is not None:
+                        stats.duplicate_rows_skipped += int(row_lo.size - kept_count)
+                    if kept_count == 0:
+                        continue
+                    if kept_count < row_lo.size:
+                        row_lo = row_lo[first_seen]
+                        row_hi = row_hi[first_seen]
+                        row_shrink = row_shrink[first_seen]
             if stats is not None:
                 kept = int(row_lo.size)
                 stats.candidate_rows += kept
@@ -1699,12 +1713,18 @@ class LocalSearch:
                 readers_by_partition,
             )
 
-    def _precompute_array_from_hdf5_partitions_with_readers(
+    def _plan_hdf5_segments(
         self,
         local_partitions: tuple[LocalSearchHDF5Partition, ...],
-        readers_by_partition: _HDF5ReaderPool,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Precompute local-search arrays from HDF5 partition row chunks."""
+    ) -> tuple[
+        np.ndarray,
+        list[_LocalSearchSegment],
+        int,
+        int,
+        int,
+        int,
+    ]:
+        """Plan locus grid and active partition segments without reading HDF5 rows."""
         active_partitions: list[LocalSearchHDF5Partition] = []
         active_min_lo = -(2**63)
         active_loci = np.array([], dtype=np.int64)
@@ -1825,6 +1845,29 @@ class LocalSearch:
             )
 
         loci = np.asarray(precomputed_loci, dtype=np.int64)
+        return (
+            loci,
+            planned_segments,
+            start_locus,
+            start_locus_index,
+            end_locus,
+            end_locus_index,
+        )
+
+    def _precompute_array_from_hdf5_partitions_with_readers(
+        self,
+        local_partitions: tuple[LocalSearchHDF5Partition, ...],
+        readers_by_partition: _HDF5ReaderPool,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Precompute local-search arrays from HDF5 partition row chunks."""
+        (
+            loci,
+            planned_segments,
+            start_locus,
+            start_locus_index,
+            end_locus,
+            end_locus_index,
+        ) = self._plan_hdf5_segments(local_partitions)
         accumulator = DenseLocalSearchAccumulator(loci, self.precompute_stats)
         min_eligible_lo = (
             self.snp_first if self.initial_breakpoint_index == 0 else self.snp_first + 1
@@ -2140,3 +2183,252 @@ class LocalSearch:
         self.search_complete = True
         log_debug("Search done")
         return min_breakpoint, min_metric_details
+
+
+@dataclass
+class _SweepSegmentState:
+    """Mutable per-segment accumulation state shared across its partitions."""
+
+    snp_top: int
+    diag_pos: np.ndarray
+    diag_val: np.ndarray
+    accumulator: DenseLocalSearchAccumulator
+    first_seen: _FirstSeenPairFilter | None
+    remaining_partitions: int
+    diag_index: _PositionIndex | None = None
+
+    def get_diag_index(self) -> _PositionIndex:
+        if self.diag_index is None:
+            self.diag_index = _PositionIndex(self.diag_pos)
+        return self.diag_index
+
+
+@dataclass(frozen=True)
+class _SweepConsumer:
+    """One (segment, partition) binding during a partition-centric sweep."""
+
+    lo_min: int
+    lo_max: int
+    forget_below: int
+    remember_from: int
+    state: _SweepSegmentState
+
+
+def run_hdf5_local_search_batch(
+    chr_name: str,
+    batch: list[tuple[int, int, int]],
+    breakpoint_loci: list[int],
+    total_sum: decimal.Decimal | float | int,
+    total_n: decimal.Decimal | float | int,
+    store: CovarianceStore,
+    subset_name: str = "local_search",
+    chunk_rows: int = 1_000_000,
+) -> list[tuple[int, tuple[int, dict[str, decimal.Decimal | float] | None]]]:
+    """Run a contiguous batch of array local-search breakpoints in one partition sweep.
+
+    Each HDF5 covariance partition touched by the batch is opened, read, and
+    decompressed at most once, feeding its chunks in ascending partition and row
+    order into every active breakpoint window that overlaps it.
+    """
+    results: dict[int, tuple[int, dict[str, decimal.Decimal | float] | None]] = {}
+    prepared: list[tuple[int, LocalSearch]] = []
+    unique_bounds: set[tuple[int, int]] = set()
+
+    for idx, start, stop in batch:
+        try:
+            ls = LocalSearch(
+                chr_name,
+                start,
+                stop,
+                idx,
+                breakpoint_loci,
+                total_sum,
+                total_n,
+                store,
+                use_decimal=False,
+            )
+            prepared.append((idx, ls))
+            unique_bounds.update(ls.partitions)
+        except Exception as exc:
+            log_msg(
+                f"LocalSearch error at index {idx} during setup: {exc}; "
+                "keeping original"
+            )
+            results[idx] = (breakpoint_loci[idx], None)
+
+    if not prepared:
+        return [(idx, results[idx]) for idx, _, _ in batch]
+
+    sorted_bounds = sorted(unique_bounds)
+    part_meta: dict[tuple[int, int], LocalSearchHDF5Partition] = {
+        bounds: local_search_hdf5_partition(chr_name, store, bounds[0], bounds[1])
+        for bounds in sorted_bounds
+    }
+
+    consumers_by_partition: dict[tuple[int, int], list[_SweepConsumer]] = {}
+    planned_jobs: list[
+        tuple[int, LocalSearch, np.ndarray, DenseLocalSearchAccumulator]
+    ] = []
+
+    for idx, ls in prepared:
+        try:
+            local_parts = tuple(part_meta[b] for b in ls.partitions)
+            ls.loaded_partition_count = len(local_parts)
+            ls.loaded_row_count = int(sum(p.source_row_count for p in local_parts))
+            (
+                loci,
+                planned_segments,
+                start_locus,
+                start_locus_index,
+                end_locus,
+                end_locus_index,
+            ) = ls._plan_hdf5_segments(local_parts)
+            ls.start_locus = start_locus
+            ls.start_locus_index = start_locus_index
+            ls.end_locus = end_locus
+            ls.end_locus_index = end_locus_index
+
+            accumulator = DenseLocalSearchAccumulator(loci, ls.precompute_stats)
+            min_eligible_lo = (
+                ls.snp_first if ls.initial_breakpoint_index == 0 else ls.snp_first + 1
+            )
+            for segment in planned_segments:
+                segment_loci = loci[segment.loci_start : segment.loci_stop]
+                if segment_loci.size == 0:
+                    continue
+                lo_min = max(int(segment_loci[0]), min_eligible_lo)
+                lo_max = min(int(segment_loci[-1]), ls.snp_last)
+                if lo_min > lo_max:
+                    continue
+                active_partition_list = cast(
+                    "list[LocalSearchHDF5Partition]", list(segment.active_partitions)
+                )
+                diag_pos, diag_val = _active_diagonal_from_hdf5_partitions(
+                    active_partition_list,
+                    segment.active_min_lo,
+                )
+                if diag_pos.size == 0:
+                    continue
+                eff_lo_min = max(segment.active_min_lo, lo_min)
+                if eff_lo_min > lo_max:
+                    continue
+                need_dedup = len(active_partition_list) > 1 and not all(
+                    p.owned_only for p in active_partition_list
+                )
+                later_min_lo = [_NO_LATER_LO] * (len(active_partition_list) + 1)
+                if need_dedup:
+                    for p_idx in range(len(active_partition_list) - 1, -1, -1):
+                        p_loci = active_partition_list[p_idx].loci
+                        first_loc = int(p_loci[0]) if p_loci.size else _NO_LATER_LO
+                        later_min_lo[p_idx] = min(first_loc, later_min_lo[p_idx + 1])
+                seg_state = _SweepSegmentState(
+                    snp_top=ls.snp_top,
+                    diag_pos=diag_pos,
+                    diag_val=diag_val,
+                    accumulator=accumulator,
+                    first_seen=_FirstSeenPairFilter() if need_dedup else None,
+                    remaining_partitions=len(active_partition_list),
+                )
+                for p_idx, part in enumerate(active_partition_list):
+                    key = (part.start, part.end)
+                    consumers_by_partition.setdefault(key, []).append(
+                        _SweepConsumer(
+                            lo_min=eff_lo_min,
+                            lo_max=lo_max,
+                            forget_below=later_min_lo[p_idx],
+                            remember_from=later_min_lo[p_idx + 1],
+                            state=seg_state,
+                        )
+                    )
+            planned_jobs.append((idx, ls, loci, accumulator))
+        except Exception as exc:
+            log_msg(
+                f"LocalSearch error at index {idx} during planning: {exc}; "
+                "keeping original"
+            )
+            results[idx] = (breakpoint_loci[idx], None)
+
+    for bounds in sorted_bounds:
+        consumers = consumers_by_partition.get(bounds)
+        if not consumers:
+            continue
+        for c in consumers:
+            if c.state.first_seen is not None:
+                c.state.first_seen.forget_below(c.forget_below)
+        union_lo_min = min(c.lo_min for c in consumers)
+        union_lo_max = max(c.lo_max for c in consumers)
+        part = part_meta[bounds]
+        with open_covariance_reader(part.path, part.start, part.end) as reader:
+            for chunk in reader.iter_rows(union_lo_min, union_lo_max, chunk_rows):
+                if chunk.lo.size == 0:
+                    continue
+                c0 = int(chunk.lo[0])
+                c1 = int(chunk.lo[-1])
+                for c in consumers:
+                    if c1 < c.lo_min or c0 > c.lo_max:
+                        continue
+                    if c0 >= c.lo_min and c1 <= c.lo_max:
+                        r_lo = chunk.lo
+                        r_hi = chunk.hi
+                        r_sh = chunk.shrink_ld
+                    else:
+                        left = int(np.searchsorted(chunk.lo, c.lo_min, side="left"))
+                        right = int(np.searchsorted(chunk.lo, c.lo_max, side="right"))
+                        if left >= right:
+                            continue
+                        r_lo = chunk.lo[left:right]
+                        r_hi = chunk.hi[left:right]
+                        r_sh = chunk.shrink_ld[left:right]
+                    if int(r_hi.max()) > c.state.snp_top:
+                        eligible = r_hi <= c.state.snp_top
+                        if not np.any(eligible):
+                            continue
+                        r_lo = r_lo[eligible]
+                        r_hi = r_hi[eligible]
+                        r_sh = r_sh[eligible]
+                    if c.state.first_seen is not None:
+                        keep = c.state.first_seen.mask(
+                            r_lo,
+                            r_hi,
+                            remember_from=c.remember_from,
+                            sorted_input=True,
+                        )
+                        if keep is not None:
+                            kept_count = int(np.count_nonzero(keep))
+                            if kept_count == 0:
+                                continue
+                            if kept_count < r_lo.size:
+                                r_lo = r_lo[keep]
+                                r_hi = r_hi[keep]
+                                r_sh = r_sh[keep]
+                    _add_row_chunk_values(
+                        r_lo,
+                        r_hi,
+                        r_sh,
+                        c.state.get_diag_index(),
+                        c.state.diag_val,
+                        c.state.accumulator,
+                    )
+        for c in consumers:
+            c.state.remaining_partitions -= 1
+            if c.state.remaining_partitions <= 0:
+                c.state.diag_index = None
+                c.state.first_seen = None
+
+    for idx, ls, loci, accumulator in planned_jobs:
+        try:
+            ls._array_loci = loci
+            ls._array_sum_vert = accumulator.sum_vert
+            ls._array_sum_horiz = accumulator.sum_horiz
+            ls.precomputed["locus_list"] = loci.tolist()
+            ls.init_complete = True
+            bp, m = ls.search()
+            results[idx] = (bp if bp is not None else breakpoint_loci[idx], m)
+        except Exception as exc:
+            log_msg(
+                f"LocalSearch error at index {idx} during search: {exc}; "
+                "keeping original"
+            )
+            results[idx] = (breakpoint_loci[idx], None)
+
+    return [(idx, results[idx]) for idx, _, _ in batch]

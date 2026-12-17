@@ -491,13 +491,13 @@ def _pairwise_ld_compact_chunk_impl(
     theta: float,
     cutoff: float,
     i_start: int,
+    i_stop: int,
     target_rows: int,
     capacity: int,
 ) -> tuple[int, np.ndarray, np.ndarray, np.ndarray]:
     """Generate one bounded compact-output chunk with the uint8 backend."""
     n_haps = hap_mat.shape[1]
     n_total = float(n_haps)
-    n_snps = hap_mat.shape[0]
     shrink_scale = (1.0 - theta) * (1.0 - theta)
     diag_adjust = (theta / 2.0) * (1.0 - theta / 2.0)
 
@@ -507,7 +507,7 @@ def _pairwise_ld_compact_chunk_impl(
 
     cnt = 0
     i = i_start
-    while i < n_snps:
+    while i < i_stop:
         gpos1 = gpos_arr[i]
         j_stop = j_stop_by_i[i]
         n1x = hap_sums[i]
@@ -558,15 +558,16 @@ def _pairwise_ld_compact_chunk_bitpacked_impl(
     theta: float,
     cutoff: float,
     i_start: int,
+    i_stop: int,
     target_rows: int,
     capacity: int,
 ) -> tuple[int, np.ndarray, np.ndarray, np.ndarray]:
     """Generate one bounded compact-output chunk with packed haplotypes."""
     n_total = float(n_haps)
-    n_snps = packed_hap_mat.shape[0]
     n_words = packed_hap_mat.shape[1]
     shrink_scale = (1.0 - theta) * (1.0 - theta)
     diag_adjust = (theta / 2.0) * (1.0 - theta / 2.0)
+    f_arr = hap_sums / n_total
 
     ii = np.empty(capacity, dtype=np.int32)
     jj = np.empty(capacity, dtype=np.int32)
@@ -574,11 +575,11 @@ def _pairwise_ld_compact_chunk_bitpacked_impl(
 
     cnt = 0
     i = i_start
-    while i < n_snps:
+    while i < i_stop:
         gpos1 = gpos_arr[i]
         j_stop = j_stop_by_i[i]
         n1x = hap_sums[i]
-        f1 = n1x / n_total
+        f1 = f_arr[i]
         has_prev_gpos = False
         prev_gpos_j = 0.0
         prev_ee = 1.0
@@ -592,9 +593,8 @@ def _pairwise_ld_compact_chunk_bitpacked_impl(
                         packed_hap_mat[i, word] & packed_hap_mat[j, word]
                     )
                 n11 = float(n11_count)
-            nx1 = hap_sums[j]
             f11 = n11 / n_total
-            f2 = nx1 / n_total
+            f2 = f_arr[j]
             d_naive = f11 - f1 * f2
             gpos_j = gpos_arr[j]
             df = gpos_j - gpos1
@@ -704,6 +704,8 @@ def _compact_pair_chunks_single_pass(
     theta: float,
     cutoff: float,
     chunk_rows: int,
+    i_begin: int = 0,
+    i_end: int | None = None,
 ) -> Iterator[CovarianceRowChunk]:
     """Stream compact rows without pre-counting pairs.
 
@@ -711,11 +713,12 @@ def _compact_pair_chunks_single_pass(
     size is reached. This avoids the historical two-pass compact-output path.
     """
     target_rows = max(int(chunk_rows), 1)
-    capacity = target_rows + hap_mat.shape[0]
-    i_start = 0
     n_snps = hap_mat.shape[0]
-    while i_start < n_snps:
-        i_stop, ii, jj, shrink_ld = _pairwise_ld_compact_chunk_impl(
+    capacity = target_rows + n_snps
+    i_start = max(0, i_begin)
+    i_limit = n_snps if i_end is None else min(n_snps, max(i_start, i_end))
+    while i_start < i_limit:
+        i_next, ii, jj, shrink_ld = _pairwise_ld_compact_chunk_impl(
             hap_mat,
             gpos_arr,
             hap_sums,
@@ -725,6 +728,7 @@ def _compact_pair_chunks_single_pass(
             theta,
             cutoff,
             i_start,
+            i_limit,
             target_rows,
             capacity,
         )
@@ -734,9 +738,9 @@ def _compact_pair_chunks_single_pass(
                 hi=pos_arr[jj],
                 shrink_ld=shrink_ld,
             )
-        if i_stop <= i_start:
+        if i_next <= i_start:
             raise RuntimeError("compact covariance chunk generation did not advance")
-        i_start = i_stop
+        i_start = i_next
 
 
 def _compact_pair_chunks_single_pass_bitpacked(
@@ -751,6 +755,8 @@ def _compact_pair_chunks_single_pass_bitpacked(
     theta: float,
     cutoff: float,
     chunk_rows: int,
+    i_begin: int = 0,
+    i_end: int | None = None,
 ) -> Iterator[CovarianceRowChunk]:
     """Stream compact rows from a bit-packed haplotype matrix.
 
@@ -758,11 +764,12 @@ def _compact_pair_chunks_single_pass_bitpacked(
     intersections with popcounts over packed ``uint64`` words.
     """
     target_rows = max(int(chunk_rows), 1)
-    capacity = target_rows + packed_hap_mat.shape[0]
-    i_start = 0
     n_snps = packed_hap_mat.shape[0]
-    while i_start < n_snps:
-        i_stop, ii, jj, shrink_ld = _pairwise_ld_compact_chunk_bitpacked_impl(
+    capacity = target_rows + n_snps
+    i_start = max(0, i_begin)
+    i_limit = n_snps if i_end is None else min(n_snps, max(i_start, i_end))
+    while i_start < i_limit:
+        i_next, ii, jj, shrink_ld = _pairwise_ld_compact_chunk_bitpacked_impl(
             packed_hap_mat,
             gpos_arr,
             hap_sums,
@@ -773,6 +780,7 @@ def _compact_pair_chunks_single_pass_bitpacked(
             theta,
             cutoff,
             i_start,
+            i_limit,
             target_rows,
             capacity,
         )
@@ -782,9 +790,9 @@ def _compact_pair_chunks_single_pass_bitpacked(
                 hi=pos_arr[jj],
                 shrink_ld=shrink_ld,
             )
-        if i_stop <= i_start:
+        if i_next <= i_start:
             raise RuntimeError("bitpacked compact chunk generation did not advance")
-        i_start = i_stop
+        i_start = i_next
 
 
 def _profile_next_chunks(
@@ -947,6 +955,9 @@ def calc_covariance(
     ld_kernel: str = "bitpacked",
     profile: dict[str, float] | None = None,
     sidecar: CovarianceSidecarAccumulator | None = None,
+    owned_lo_min: int | None = None,
+    owned_lo_max: int | None = None,
+    owned_lo_min_inclusive: bool = True,
 ) -> None:
     """Calculate the Wen/Stephens shrinkage LD estimate from a VCF/BCF file.
 
@@ -1064,14 +1075,36 @@ def calc_covariance(
     if compact_output and assume_sorted_unique_rows:
         write_start = time.perf_counter()
         try:
-            if sidecar is not None:
+            is_owned_only = owned_lo_min is not None or owned_lo_max is not None
+            i_begin = (
+                int(
+                    np.searchsorted(
+                        pos_arr,
+                        owned_lo_min,
+                        side="left" if owned_lo_min_inclusive else "right",
+                    )
+                )
+                if owned_lo_min is not None
+                else 0
+            )
+            i_end = (
+                int(np.searchsorted(pos_arr, owned_lo_max, side="right"))
+                if owned_lo_max is not None
+                else int(pos_arr.size)
+            )
+            diag_pos_override: np.ndarray | None = None
+            diag_val_override: np.ndarray | None = None
+            if sidecar is not None or is_owned_only:
                 diag_valid, diag_val_all = _diag_values_impl(
                     hap_sums, float(n_haps), theta, cutoff
                 )
-                sidecar.set_diagonals(
-                    pos_arr[diag_valid].astype(np.int64, copy=False),
-                    diag_val_all[diag_valid],
-                )
+                diag_pos_all = pos_arr[diag_valid].astype(np.int64, copy=False)
+                diag_val_valid = diag_val_all[diag_valid]
+                if sidecar is not None:
+                    sidecar.set_diagonals(diag_pos_all, diag_val_valid)
+                if is_owned_only:
+                    diag_pos_override = diag_pos_all
+                    diag_val_override = diag_val_valid
             if ld_kernel == "bitpacked":
                 # packed at decode time by read_reference_panel(layout="packed")
                 packed_hap_mat = inputs.packed_hap_mat
@@ -1090,6 +1123,8 @@ def calc_covariance(
                     theta,
                     cutoff,
                     compact_chunk_rows,
+                    i_begin=i_begin,
+                    i_end=i_end,
                 )
             else:
                 assert inputs.hap_mat is not None
@@ -1104,6 +1139,8 @@ def calc_covariance(
                     theta,
                     cutoff,
                     compact_chunk_rows,
+                    i_begin=i_begin,
+                    i_end=i_end,
                 )
                 if profile is not None:
                     profile["pack_seconds"] = 0.0
@@ -1117,6 +1154,9 @@ def calc_covariance(
                 chunk_rows=compact_chunk_rows,
                 compression=compression,
                 assume_sorted_unique=True,
+                diag_pos_override=diag_pos_override,
+                diag_val_override=diag_val_override,
+                owned_only=is_owned_only,
             )
             if profile is not None:
                 write_total = time.perf_counter() - write_start

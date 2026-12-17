@@ -377,3 +377,34 @@ def test_apply_filter_falls_back_to_scipy_when_numba_unavailable(monkeypatch):
 
     result = apply_filter(_ARR, width)
     np.testing.assert_array_equal(result["filtered"], expected)
+
+
+@pytest.mark.parametrize("mode", ["symmetric", "scipy-periodic"])
+def test_oaconvolve_plateau_safe_matches_direct_on_flat_regions(mode):
+    """Long zero/constant plateaus must not yield spurious minima at width >= 64."""
+    flat_big = np.zeros(5000, dtype=np.float64)
+    flat_big[2000:2500] = 5.0
+    flat_big[2200:2300] = 1.0 + np.abs(np.arange(100) - 50) * 0.05
+
+    width = 200
+    window = _filter_window(width, mode)
+    kernel = window / window.sum()
+    ref = ndimage.convolve1d(flat_big, kernel)
+    ref_minima = sig.argrelextrema(ref, np.less)[0]
+
+    got = apply_filter(flat_big, width=width, window_mode=mode)
+    np.testing.assert_array_equal(got["filtered_minima_ind"], ref_minima)
+    np.testing.assert_allclose(got["filtered"], ref, atol=1e-11, rtol=1e-11)
+
+    for edge in (
+        np.zeros(2000, dtype=np.float64),
+        np.full(2000, 3.5, dtype=np.float64),
+        np.concatenate([np.zeros(1000), np.ones(1000)]),
+        np.where(np.arange(3000) == 1500, 1e6, 0.0),
+    ):
+        ref_e = ndimage.convolve1d(edge, kernel)
+        got_e = apply_filter(edge, width=width, window_mode=mode)
+        np.testing.assert_array_equal(
+            got_e["filtered_minima_ind"],
+            sig.argrelextrema(ref_e, np.less)[0],
+        )

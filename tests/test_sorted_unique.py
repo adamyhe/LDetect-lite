@@ -10,6 +10,7 @@ import pytest
 from ldetect_lite._util.sorted_unique import sorted_unique_counts, unique_loci
 from ldetect_lite.io.covariance_hdf5 import (
     CovarianceRowChunk,
+    open_covariance_reader,
     write_compact_covariance_partition_hdf5_append,
 )
 
@@ -122,5 +123,6 @@ def test_append_writer_lo_index_unchanged_across_chunk_splits(tmp_path: Path) ->
     with h5py.File(path, "r") as h5:
         np.testing.assert_array_equal(h5["index/lo_values"][:], exp_values)
         np.testing.assert_array_equal(h5["index/lo_offsets"][:], exp_offsets)
-        np.testing.assert_array_equal(h5["covariance/lo"][:], lo)
         np.testing.assert_array_equal(h5["covariance/hi"][:], hi)
+    with open_covariance_reader(path, int(positions[0]), int(positions[-1])) as reader:
+        np.testing.assert_array_equal(reader.read_all().lo, lo)

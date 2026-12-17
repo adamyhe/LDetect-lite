@@ -1002,3 +1002,52 @@ def test_local_search_clips_hdf5_reads_to_search_window(tmp_path: Path) -> None:
     assert float(array_metric["sum"]) == pytest.approx(float(legacy_metric["sum"]))
     assert array_ls.precompute_stats.hdf5_segment_partition_reads < len(partitions) * 2
     assert array_ls.precompute_stats.rows_read > 0
+
+
+def test_run_hdf5_local_search_batch_matches_single_breakpoint(
+    tmp_path: Path,
+) -> None:
+    """Partition-centric multi-breakpoint sweep matches single-breakpoint runs."""
+    from ldetect_lite.local_search import run_hdf5_local_search_batch
+
+    loci = [i * 100 for i in range(1, 16)]  # 100..1500
+    r2 = {
+        (a, b): 0.25 / (1 + (b - a) / 100.0)
+        for i, a in enumerate(loci)
+        for b in loci[i + 1 : i + 4]
+    }
+    partitions = [(100, 500), (400, 900), (800, 1300), (1200, 1500)]
+    store = _make_partitioned_store(tmp_path, loci, partitions, r2, compact=True)
+    breakpoints = [400, 800, 1200]
+    metric = _metric(store, breakpoints, 100, 1500)
+    tasks = [(0, 100, 600), (1, 600, 1000), (2, 1000, 1500)]
+
+    batch_out = dict(
+        run_hdf5_local_search_batch(
+            "chr1",
+            tasks,
+            breakpoints,
+            metric["sum"],
+            metric["N_zero"],
+            store,
+        )
+    )
+    for idx, start, stop in tasks:
+        ls = LocalSearch(
+            "chr1",
+            start,
+            stop,
+            idx,
+            breakpoints,
+            metric["sum"],
+            metric["N_zero"],
+            store,
+            use_decimal=False,
+        )
+        ref_bp, ref_m = ls.search()
+        got_bp, got_m = batch_out[idx]
+        assert got_bp == (ref_bp if ref_bp is not None else breakpoints[idx])
+        assert (got_m is None) == (ref_m is None)
+        if got_m is not None and ref_m is not None:
+            assert float(got_m["sum"]) == float(ref_m["sum"])
+            assert float(got_m["N_zero"]) == float(ref_m["N_zero"])

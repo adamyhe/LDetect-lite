@@ -440,6 +440,7 @@ def metric_from_files(
     breakpoints: list[int],
     workers: int = 1,
     owned_index: OwnedIndex | None = None,
+    executor: ProcessPoolExecutor | None = None,
 ) -> MetricDict:
     """Compute the LD block metric without materializing chromosome-wide pairs.
 
@@ -515,6 +516,7 @@ def metric_from_files(
             unique_diag_pos=unique_diag_pos,
             unique_diag_val=unique_diag_val,
             workers=metric_workers,
+            executor=executor,
         )
         worker_wait_seconds += time.perf_counter() - worker_start
     else:
@@ -578,12 +580,41 @@ def _metric_partition_results_parallel(
     unique_diag_pos: np.ndarray,
     unique_diag_val: np.ndarray,
     workers: int,
+    executor: ProcessPoolExecutor | None = None,
 ) -> list[_MetricPartitionResult]:
     selected = (
         active_partitions
         if active_partitions is not None
         else [(p_index, start, end) for p_index, (start, end) in enumerate(partitions)]
     )
+    if executor is not None:
+        n_batches = min(workers, len(selected))
+        batches: list[list[tuple[int, int, int]]] = [[] for _ in range(n_batches)]
+        for i, item in enumerate(selected):
+            batches[i % n_batches].append(item)
+        parts_tuple = tuple(partitions)
+        batch_futures = [
+            executor.submit(
+                _metric_partition_batch_worker,
+                (
+                    name,
+                    store.root,
+                    batch,
+                    parts_tuple,
+                    snp_first,
+                    snp_last,
+                    breakpoints,
+                    unique_diag_pos,
+                    unique_diag_val,
+                ),
+            )
+            for batch in batches
+        ]
+        by_p_index: dict[int, _MetricPartitionResult] = {}
+        for fut in batch_futures:
+            for res in fut.result():
+                by_p_index[res.p_index] = res
+        return [by_p_index[p_index] for p_index, _, _ in selected]
     task_args = [
         (
             name,
@@ -624,6 +655,50 @@ def _metric_partition_results_parallel(
                 next_submit += 1
 
     return [result for result in results if result is not None]
+
+
+def _metric_partition_batch_worker(
+    args: tuple[
+        str,
+        Path,
+        list[tuple[int, int, int]],
+        tuple[tuple[int, int], ...],
+        int,
+        int,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+    ],
+) -> list[_MetricPartitionResult]:
+    (
+        name,
+        root,
+        batch,
+        partitions,
+        snp_first,
+        snp_last,
+        breakpoints,
+        unique_diag_pos,
+        unique_diag_val,
+    ) = args
+    store = CovarianceStore(root=root)
+    parts_list = list(partitions)
+    return [
+        _metric_partition_result(
+            name=name,
+            store=store,
+            partitions=parts_list,
+            p_index=p_index,
+            start=start,
+            end=end,
+            snp_first=snp_first,
+            snp_last=snp_last,
+            breakpoints=breakpoints,
+            unique_diag_pos=unique_diag_pos,
+            unique_diag_val=unique_diag_val,
+        )
+        for p_index, start, end in batch
+    ]
 
 
 def _init_metric_worker(

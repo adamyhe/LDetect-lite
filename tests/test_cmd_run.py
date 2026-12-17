@@ -99,6 +99,11 @@ def test_covariance_compression_accepts_lzf() -> None:
     assert args.covariance_compression == "lzf"
 
 
+def test_covariance_compression_accepts_lz4() -> None:
+    args = _parse_run_args(["--covariance-compression", "lz4"])
+    assert args.covariance_compression == "lz4"
+
+
 def test_ld_kernel_defaults_to_bitpacked() -> None:
     assert _parse_run_args([]).ld_kernel == "bitpacked"
 

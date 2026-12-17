@@ -36,6 +36,7 @@ from ldetect_lite.local_search import (
     LocalSearch,
     LocalSearchHDF5Partition,
     local_search_hdf5_partition,
+    run_hdf5_local_search_batch,
 )
 from ldetect_lite.metric import Metric
 
@@ -115,6 +116,7 @@ def find_breakpoints(
     subsets: set[str] | None = None,
     filter_window: str = "symmetric",
     filter_workers: int = 1,
+    executor: ProcessPoolExecutor | None = None,
 ) -> None:
     """Run minima detection and write selected breakpoint subsets to JSON.
 
@@ -293,6 +295,7 @@ def find_breakpoints(
             metric_cov,
             metric_workers,
             metric_owned_index,
+            executor=executor,
         )
         _log_metric(fourier_metric)
         log_memory_checkpoint("fourier_metric_end")
@@ -315,6 +318,7 @@ def find_breakpoints(
             metric_cov,
             metric_workers,
             metric_owned_index,
+            executor=executor,
         )
         _log_metric(uniform_metric)
         log_memory_checkpoint("uniform_metric_end")
@@ -340,6 +344,7 @@ def find_breakpoints(
             use_decimal=use_decimal,
             covariance_cache=covariance_cache,
             subset_name="fourier_ls",
+            executor=executor,
         )
         log_memory_checkpoint("fourier_local_search_end")
         fourier_ls_unrefined_count = _warn_if_unrefined("fourier_ls", fourier_ls)
@@ -362,6 +367,7 @@ def find_breakpoints(
             use_decimal=use_decimal,
             covariance_cache=covariance_cache,
             subset_name="uniform_ls",
+            executor=executor,
         )
         log_memory_checkpoint("uniform_local_search_end")
         uniform_ls_unrefined_count = _warn_if_unrefined("uniform_ls", uniform_ls)
@@ -378,6 +384,7 @@ def find_breakpoints(
             metric_cov,
             metric_workers,
             metric_owned_index,
+            executor=executor,
         )
         log_memory_checkpoint("fourier_ls_metric_end")
     uniform_ls_metric = None
@@ -393,6 +400,7 @@ def find_breakpoints(
             metric_cov,
             metric_workers,
             metric_owned_index,
+            executor=executor,
         )
         log_memory_checkpoint("uniform_ls_metric_end")
 
@@ -494,6 +502,7 @@ def _apply_metric(
     covariance_arrays: ChromosomeCovariance | None = None,
     metric_workers: int = 1,
     owned_index: OwnedIndex | None = None,
+    executor: ProcessPoolExecutor | None = None,
 ) -> MetricDict:
     if covariance_arrays is not None and not use_decimal:
         return metric_from_arrays(covariance_arrays, loci)
@@ -506,6 +515,7 @@ def _apply_metric(
         use_decimal=use_decimal,
         workers=metric_workers,
         owned_index=owned_index,
+        executor=executor if metric_workers > 1 else None,
     )
     return m.calc_metric()
 
@@ -649,6 +659,22 @@ def _local_search_group_worker(
     ]
 
 
+def _contiguous_batches(
+    tasks: list[tuple[int, int, int]], n_batches: int
+) -> list[list[tuple[int, int, int]]]:
+    """Split ordered breakpoint tasks into contiguous balanced batches."""
+    n = len(tasks)
+    k = max(1, min(n_batches, n))
+    base, extra = divmod(n, k)
+    batches: list[list[tuple[int, int, int]]] = []
+    pos = 0
+    for i in range(k):
+        size = base + (1 if i < extra else 0)
+        batches.append(tasks[pos : pos + size])
+        pos += size
+    return batches
+
+
 def _run_local_search(
     chr_name: str,
     breakpoint_loci: list[int],
@@ -660,6 +686,7 @@ def _run_local_search(
     use_decimal: bool = False,
     covariance_cache: ChromosomeCovariance | None = None,
     subset_name: str = "local_search",
+    executor: ProcessPoolExecutor | None = None,
 ) -> _LocalSearchGroupResult:
     """Refine all breakpoints for one subset and log aggregate elapsed time.
 
@@ -736,57 +763,22 @@ def _run_local_search(
                 if idx == 0:
                     log_memory_checkpoint(f"{subset_name}_breakpoint0_end")
         else:
-            grouped_tasks = _group_local_search_tasks(
-                chr_name, tasks, breakpoint_loci, store
-            )
-            for partition_bounds, group in grouped_tasks:
-                group_load_start = time.perf_counter()
-                group_hdf5_partitions = tuple(
-                    local_search_hdf5_partition(chr_name, store, start, end)
-                    for start, end in partition_bounds
-                )
-                group_load_seconds = time.perf_counter() - group_load_start
-                group_row_count = sum(
-                    partition.source_row_count for partition in group_hdf5_partitions
-                )
-                log_msg(
-                    f"Local search {subset_name} group loaded: "
-                    f"breakpoints={len(group)} partitions={len(partition_bounds)} "
-                    f"rows={group_row_count} "
-                    f"load_seconds={group_load_seconds:.3f} "
-                    "canonicalize_seconds=0.000"
-                )
-                group_cache = ChromosomeCovariance(
-                    loci=np.array([], dtype=np.int64),
-                    i_pos=np.array([], dtype=np.int64),
-                    j_pos=np.array([], dtype=np.int64),
-                    r2=np.array([], dtype=np.float64),
-                    partitions=partition_bounds,
-                    partition_arrays=(),
-                )
-                for idx, start, stop in group:
-                    if idx == 0:
-                        log_memory_checkpoint(f"{subset_name}_breakpoint0_start")
-                    results[idx] = _local_search_worker(
-                        chr_name,
-                        start,
-                        stop,
-                        idx,
-                        breakpoint_loci,
-                        total_sum,
-                        total_n,
-                        store,
-                        use_decimal,
-                        covariance_cache=group_cache,
-                        local_search_hdf5_partitions=group_hdf5_partitions,
-                        subset_name=subset_name,
-                    )
-                    if idx == 0:
-                        log_memory_checkpoint(f"{subset_name}_breakpoint0_end")
+            log_memory_checkpoint(f"{subset_name}_breakpoint0_start")
+            for idx, result in run_hdf5_local_search_batch(
+                chr_name,
+                tasks,
+                breakpoint_loci,
+                total_sum,
+                total_n,
+                store,
+                subset_name=subset_name,
+            ):
+                results[idx] = result
+            log_memory_checkpoint(f"{subset_name}_breakpoint0_end")
     elif use_decimal:
-        with ProcessPoolExecutor(max_workers=workers) as pool:
+        if executor is not None:
             futures = {
-                pool.submit(
+                executor.submit(
                     _local_search_worker,
                     chr_name,
                     start,
@@ -804,38 +796,79 @@ def _run_local_search(
             for fut in as_completed(futures):
                 idx = futures[fut]
                 results[idx] = fut.result()
+        else:
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                futures = {
+                    pool.submit(
+                        _local_search_worker,
+                        chr_name,
+                        start,
+                        stop,
+                        idx,
+                        breakpoint_loci,
+                        total_sum,
+                        total_n,
+                        store,
+                        use_decimal,
+                        subset_name=subset_name,
+                    ): idx
+                    for idx, start, stop in tasks
+                }
+                for fut in as_completed(futures):
+                    idx = futures[fut]
+                    results[idx] = fut.result()
     else:
-        # Group breakpoints that need the same covariance partitions (same
-        # grouping used by the single-worker path above) and submit one task
-        # per *group*, not per breakpoint. Each worker loads its group's
-        # partitions once and reuses them for every breakpoint in the group,
-        # instead of every concurrent breakpoint independently reloading
-        # overlapping partitions -- which previously let per-worker memory
-        # scale with in-flight *breakpoints* rather than in-flight *workers*,
-        # and could exhaust memory (see notes/logs on the OOM crash this
-        # fixed) when many concurrent tasks touched the same large partition.
-        grouped_tasks = _group_local_search_tasks(
-            chr_name, tasks, breakpoint_loci, store
-        )
-        with ProcessPoolExecutor(max_workers=workers) as pool:
-            group_futures = [
-                pool.submit(
-                    _local_search_group_worker,
+        # Partition breakpoints into contiguous runs (one per worker) and sweep
+        # each worker's touched HDF5 partitions once, eliminating redundant
+        # decompression across overlapping breakpoint windows while keeping
+        # per-worker memory bounded to at most a few active segments at a time.
+        batches = _contiguous_batches(tasks, workers)
+        if len(batches) == 1:
+            for idx, result in run_hdf5_local_search_batch(
+                chr_name,
+                batches[0],
+                breakpoint_loci,
+                total_sum,
+                total_n,
+                store,
+                subset_name=subset_name,
+            ):
+                results[idx] = result
+        elif executor is not None:
+            batch_futures = [
+                executor.submit(
+                    run_hdf5_local_search_batch,
                     chr_name,
-                    partition_bounds,
-                    group,
+                    batch,
                     breakpoint_loci,
                     total_sum,
                     total_n,
                     store,
-                    use_decimal,
                     subset_name,
                 )
-                for partition_bounds, group in grouped_tasks
+                for batch in batches
             ]
-            for group_fut in as_completed(group_futures):
-                for idx, result in group_fut.result():
+            for batch_fut in as_completed(batch_futures):
+                for idx, result in batch_fut.result():
                     results[idx] = result
+        else:
+            with ProcessPoolExecutor(max_workers=len(batches)) as pool:
+                batch_futures = [
+                    pool.submit(
+                        run_hdf5_local_search_batch,
+                        chr_name,
+                        batch,
+                        breakpoint_loci,
+                        total_sum,
+                        total_n,
+                        store,
+                        subset_name,
+                    )
+                    for batch in batches
+                ]
+                for batch_fut in as_completed(batch_futures):
+                    for idx, result in batch_fut.result():
+                        results[idx] = result
 
     new_loci = [results[i][0] for i in range(len(breakpoint_loci))]
     new_metrics = [results[i][1] for i in range(len(breakpoint_loci))]

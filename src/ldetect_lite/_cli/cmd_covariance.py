@@ -70,11 +70,12 @@ def register(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[ty
     )
     p.add_argument(
         "--covariance-compression",
-        choices=("lzf", "zstd"),
+        choices=("lzf", "zstd", "lz4"),
         default="zstd",
         help=(
             "HDF5 compression codec for the covariance partition. 'zstd' is "
-            "smaller and faster to read/write than 'lzf' at equal precision "
+            "smaller and faster to read/write than 'lzf' at equal precision; "
+            "'lz4' trades ~10%% larger caches for faster decompression "
             "(default: zstd)."
         ),
     )

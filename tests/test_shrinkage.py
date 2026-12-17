@@ -28,7 +28,6 @@ from ldetect_lite.shrinkage import (
 )
 
 _FULL_HDF5_DATASETS = {
-    "covariance/lo",
     "covariance/hi",
     "covariance/naive_ld",
     "covariance/shrink_ld",
@@ -42,7 +41,6 @@ _FULL_HDF5_DATASETS = {
     "index/lo_offsets",
 }
 _COMPACT_HDF5_DATASETS = {
-    "covariance/lo",
     "covariance/hi",
     "covariance/shrink_ld",
     "index/diag_pos",
@@ -346,13 +344,13 @@ def test_calc_covariance_compact_output_writes_only_compact_schema(
             if path in cov
         }
         assert datasets == _COMPACT_HDF5_DATASETS
+        assert "covariance/lo" not in cov
         assert "metadata/i_id" not in cov
-        assert cov["covariance/lo"].dtype == np.int32
+        assert cov["index/lo_values"].dtype == np.int32
         assert cov["covariance/hi"].dtype == np.int32
         assert cov["covariance/shrink_ld"].dtype == np.float64
         assert cov.attrs["dataset_chunk_rows"] == HDF5_DATASET_CHUNK_ROWS
         assert cov.attrs["write_chunk_rows"] == 1_000_000
-        assert cov["covariance/lo"].chunks == (HDF5_DATASET_CHUNK_ROWS,)
         assert cov["covariance/hi"].chunks == (HDF5_DATASET_CHUNK_ROWS,)
         assert cov["covariance/shrink_ld"].chunks == (HDF5_DATASET_CHUNK_ROWS,)
 
@@ -408,8 +406,8 @@ def test_calc_covariance_compact_chunked_writer_matches_full_rows(
     with h5py.File(compact_path, "r") as cov:
         assert cov.attrs["dataset_chunk_rows"] == HDF5_DATASET_CHUNK_ROWS
         assert cov.attrs["write_chunk_rows"] == 2
-        assert cov["covariance/lo"].chunks == (HDF5_DATASET_CHUNK_ROWS,)
-        lo = cov["covariance/lo"][:]
+        assert cov["covariance/hi"].chunks == (HDF5_DATASET_CHUNK_ROWS,)
+        lo = compact_rows.lo
         lo_values = cov["index/lo_values"][:]
         lo_offsets = cov["index/lo_offsets"][:]
         expected_values, expected_counts = np.unique(lo, return_counts=True)

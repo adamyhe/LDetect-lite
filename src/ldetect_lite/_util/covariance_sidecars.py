@@ -74,6 +74,7 @@ class CovarianceSidecarAccumulator:
     _stream_snp_last: int | None = None
     _stream_center_lower_bound: int | None = None
     _stream_center_lower_inclusive: bool = True
+    _stream_owned_only: bool = False
     _stream_checkpoint: str = "fused_sidecar_vector"
     _stream_active: bool = False
     _stream_has_rows: bool = False
@@ -91,6 +92,7 @@ class CovarianceSidecarAccumulator:
         snp_last: int,
         center_lower_bound: int,
         center_lower_inclusive: bool,
+        owned_only: bool = False,
         checkpoint: str = "fused_sidecar_vector",
     ) -> None:
         """Enable bounded-memory streaming accumulation during ``wrap()``."""
@@ -99,6 +101,7 @@ class CovarianceSidecarAccumulator:
         self._stream_snp_last = snp_last
         self._stream_center_lower_bound = center_lower_bound
         self._stream_center_lower_inclusive = center_lower_inclusive
+        self._stream_owned_only = owned_only
         self._stream_checkpoint = checkpoint
 
     def set_diagonals(self, diag_pos: np.ndarray, diag_val: np.ndarray) -> None:
@@ -145,15 +148,23 @@ class CovarianceSidecarAccumulator:
             write_cutoff = end_locus
         self._stream_end_locus = end_locus
         self._stream_write_cutoff = write_cutoff
-        center_hi = min(end_locus, self._stream_snp_last)
-        self._stream_center_left = int(
-            np.searchsorted(
-                loci,
-                self._stream_center_lower_bound,
-                side="left" if self._stream_center_lower_inclusive else "right",
+        if self._stream_owned_only:
+            self._stream_center_left = 0
+            self._stream_center_right = int(
+                np.searchsorted(loci, self._stream_snp_last, side="right")
             )
-        )
-        self._stream_center_right = int(np.searchsorted(loci, center_hi, side="right"))
+        else:
+            center_hi = min(end_locus, self._stream_snp_last)
+            self._stream_center_left = int(
+                np.searchsorted(
+                    loci,
+                    self._stream_center_lower_bound,
+                    side="left" if self._stream_center_lower_inclusive else "right",
+                )
+            )
+            self._stream_center_right = int(
+                np.searchsorted(loci, center_hi, side="right")
+            )
 
     def mark_invalid(self) -> None:
         """Flag that the buffered chunks no longer reflect the full partition."""
@@ -181,6 +192,11 @@ class CovarianceSidecarAccumulator:
                             center_right=self._stream_center_right,
                             partition_sums=self._stream_sums,
                             same_grid=True,
+                            skip_odd_lo0=(
+                                self._stream_center_lower_inclusive
+                                if self._stream_owned_only
+                                else True
+                            ),
                         )
                         if unmatched:
                             # A row's lo had no diagonal entry, so the real
