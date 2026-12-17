@@ -120,3 +120,29 @@ def test_find_end_threaded_raises_at_max_srch_val() -> None:
             max_srch_val=20,
             max_workers=4,
         )
+
+
+def test_custom_binary_search_reuses_width_cache_across_phases() -> None:
+    """No width should be evaluated twice across exponential, binary, and trackback."""
+    evaluated: list[int] = []
+
+    def count(_data: np.ndarray, width: int) -> int:
+        evaluated.append(width)
+        if width < 12:
+            return 20
+        if width < 20:
+            return 10
+        return 1
+
+    width = custom_binary_search_with_trackback(
+        np.array([1.0]),
+        count,
+        srch_val=10,
+        init_search_location=4,
+        trackback_delta=12,
+        trackback_step=4,
+        search_workers=1,
+    )
+
+    assert width == 12
+    assert len(evaluated) == len(set(evaluated))

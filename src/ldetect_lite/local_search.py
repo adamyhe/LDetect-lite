@@ -6,13 +6,14 @@ import decimal
 import math
 import time
 from bisect import bisect_left
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 
 import numpy as np
+from numba import njit
 
 from ldetect_lite._util.binary_search import find_ge_ind, find_le_ind
 from ldetect_lite._util.covariance_array import (
@@ -38,6 +39,238 @@ from ldetect_lite.io.covariance_hdf5 import (
 from ldetect_lite.io.partitions import CovarianceStore, get_final_partitions
 
 _PREC = 50
+_F = TypeVar("_F", bound=Callable[..., Any])
+_numba_cache_decorator = njit(cache=True)
+
+
+def _njit_cache(fn: _F) -> _F:
+    """JIT-compile a local-search kernel while preserving its type for mypy."""
+    return cast(_F, _numba_cache_decorator(fn))
+
+
+@_njit_cache
+def _scatter_add_impl(
+    target: np.ndarray,
+    idx: np.ndarray,
+    weights: np.ndarray,
+) -> None:
+    """Accumulate weights into dense target indices in exact left-to-right order."""
+    n = idx.shape[0]
+    for k in range(n):
+        target[idx[k]] += weights[k]
+
+
+@_njit_cache
+def _first_seen_sorted_u64_impl(seen: np.ndarray, keys: np.ndarray) -> np.ndarray:
+    """Return boolean mask of sorted ``keys`` not present in sorted ``seen``."""
+    n = keys.shape[0]
+    m = seen.shape[0]
+    keep = np.ones(n, dtype=np.bool_)
+    if n == 0 or m == 0:
+        return keep
+    k0 = keys[0]
+    k_last = keys[n - 1]
+    if k_last < seen[0] or k0 > seen[m - 1]:
+        return keep
+    # Binary search starting point in seen for keys[0].
+    lo = 0
+    hi = m
+    while lo < hi:
+        mid = (lo + hi) >> 1
+        if seen[mid] < k0:
+            lo = mid + 1
+        else:
+            hi = mid
+    j = lo
+    for i in range(n):
+        kv = keys[i]
+        while j < m and seen[j] < kv:
+            j += 1
+        if j >= m:
+            break
+        if seen[j] == kv:
+            keep[i] = False
+    return keep
+
+
+@_njit_cache
+def _merge_sorted_u64_impl(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Merge two sorted uint64 arrays into one sorted array."""
+    na = a.shape[0]
+    nb = b.shape[0]
+    out = np.empty(na + nb, dtype=np.uint64)
+    i = 0
+    j = 0
+    k = 0
+    while i < na and j < nb:
+        av = a[i]
+        bv = b[j]
+        if av <= bv:
+            out[k] = av
+            i += 1
+        else:
+            out[k] = bv
+            j += 1
+        k += 1
+    while i < na:
+        out[k] = a[i]
+        i += 1
+        k += 1
+    while j < nb:
+        out[k] = b[j]
+        j += 1
+        k += 1
+    return out
+
+
+@_njit_cache
+def _accumulate_chunk_dense_tables_impl(
+    row_lo: np.ndarray,
+    row_hi: np.ndarray,
+    row_shrink: np.ndarray,
+    diag_table: np.ndarray,
+    diag_base: int,
+    diag_val: np.ndarray,
+    acc_table: np.ndarray,
+    acc_base: int,
+    sum_vert: np.ndarray,
+    sum_horiz: np.ndarray,
+) -> int:
+    """Normalize and accumulate one row chunk using dense position-index tables."""
+    n = row_lo.shape[0]
+    diag_len = diag_table.shape[0]
+    acc_len = acc_table.shape[0]
+    normalized = 0
+    prev_lo = -1
+    has_prev = False
+    d_lo = 0.0
+    a_lo = -1
+    lo_valid = False
+
+    for k in range(n):
+        lo = int(row_lo[k])
+        if (not has_prev) or lo != prev_lo:
+            prev_lo = lo
+            has_prev = True
+            off_lo = lo - diag_base
+            if 0 <= off_lo < diag_len:
+                di = int(diag_table[off_lo])
+                if di >= 0:
+                    d_lo = float(diag_val[di])
+                    lo_valid = d_lo > 0.0
+                else:
+                    lo_valid = False
+            else:
+                lo_valid = False
+            if lo_valid:
+                a_off_lo = lo - acc_base
+                if 0 <= a_off_lo < acc_len:
+                    a_lo = int(acc_table[a_off_lo])
+                else:
+                    a_lo = -1
+            else:
+                a_lo = -1
+
+        if not lo_valid:
+            continue
+
+        hi = int(row_hi[k])
+        off_hi = hi - diag_base
+        if off_hi < 0 or off_hi >= diag_len:
+            continue
+        dj = int(diag_table[off_hi])
+        if dj < 0:
+            continue
+        d_hi = float(diag_val[dj])
+        if d_hi <= 0.0:
+            continue
+
+        s = float(row_shrink[k])
+        r2 = (s * s) / (d_lo * d_hi)
+        normalized += 1
+        if a_lo >= 0:
+            sum_vert[a_lo] += r2
+        a_off_hi = hi - acc_base
+        if 0 <= a_off_hi < acc_len:
+            a_hi = int(acc_table[a_off_hi])
+            if a_hi >= 0:
+                sum_horiz[a_hi] += r2
+
+    return normalized
+
+
+@_njit_cache
+def _bsearch_exact(positions: np.ndarray, target: np.int64) -> int:
+    lo = 0
+    hi = positions.shape[0]
+    while lo < hi:
+        mid = (lo + hi) >> 1
+        if positions[mid] < target:
+            lo = mid + 1
+        else:
+            hi = mid
+    if lo < positions.shape[0] and positions[lo] == target:
+        return lo
+    return -1
+
+
+@_njit_cache
+def _accumulate_chunk_bsearch_impl(
+    row_lo: np.ndarray,
+    row_hi: np.ndarray,
+    row_shrink: np.ndarray,
+    diag_pos: np.ndarray,
+    diag_val: np.ndarray,
+    acc_loci: np.ndarray,
+    sum_vert: np.ndarray,
+    sum_horiz: np.ndarray,
+) -> int:
+    """Fallback fused chunk normalize + accumulate using binary search."""
+    n = row_lo.shape[0]
+    normalized = 0
+    prev_lo = np.int64(-1)
+    has_prev = False
+    d_lo = 0.0
+    a_lo = -1
+    lo_valid = False
+
+    for k in range(n):
+        lo = np.int64(row_lo[k])
+        if (not has_prev) or lo != prev_lo:
+            prev_lo = lo
+            has_prev = True
+            di = _bsearch_exact(diag_pos, lo)
+            if di >= 0:
+                d_lo = diag_val[di]
+                lo_valid = d_lo > 0.0
+            else:
+                lo_valid = False
+            if lo_valid:
+                a_lo = _bsearch_exact(acc_loci, lo)
+            else:
+                a_lo = -1
+
+        if not lo_valid:
+            continue
+
+        hi = np.int64(row_hi[k])
+        dj = _bsearch_exact(diag_pos, hi)
+        if dj < 0:
+            continue
+        d_hi = diag_val[dj]
+        if d_hi <= 0.0:
+            continue
+
+        s = row_shrink[k]
+        r2 = (s * s) / (d_lo * d_hi)
+        normalized += 1
+        if a_lo >= 0:
+            sum_vert[a_lo] += r2
+        a_hi = _bsearch_exact(acc_loci, hi)
+        if a_hi >= 0:
+            sum_horiz[a_hi] += r2
+
+    return normalized
 
 
 @dataclass
@@ -229,18 +462,7 @@ class DenseLocalSearchAccumulator:
 
         accumulate_start = time.perf_counter()
         weights = np.asarray(values, dtype=np.float64)[keep]
-        order = np.argsort(idx, kind="stable")
-        sorted_idx = idx[order]
-        sorted_weights = weights[order]
-        group_starts = np.concatenate(
-            (
-                np.array([0], dtype=np.int64),
-                np.flatnonzero(sorted_idx[1:] != sorted_idx[:-1]) + 1,
-            )
-        )
-        grouped_idx = sorted_idx[group_starts]
-        grouped_weights = np.add.reduceat(sorted_weights, group_starts)
-        target[grouped_idx] += grouped_weights
+        _scatter_add_impl(target, idx, weights)
         if self.stats is not None:
             self.stats.dense_accumulate_seconds += (
                 time.perf_counter() - accumulate_start
@@ -573,8 +795,13 @@ def _add_array_segment_values(
     if diag_pos.size == 0:
         return
 
-    lo_min = int(segment_loci[0])
-    lo_max = int(segment_loci[-1])
+    lo_min = max(
+        int(segment_loci[0]),
+        snp_first if include_snp_first else snp_first + 1,
+    )
+    lo_max = min(int(segment_loci[-1]), snp_last)
+    if lo_min > lo_max:
+        return
     slice_start = time.perf_counter()
     left = int(np.searchsorted(active_lo, lo_min, side="left"))
     right = int(np.searchsorted(active_lo, lo_max, side="right"))
@@ -646,8 +873,13 @@ def _add_hdf5_segment_values(
     if diag_pos.size == 0:
         return
 
-    lo_min = int(segment_loci[0])
-    lo_max = int(segment_loci[-1])
+    lo_min = max(
+        int(segment_loci[0]),
+        snp_first if include_snp_first else snp_first + 1,
+    )
+    lo_max = min(int(segment_loci[-1]), snp_last)
+    if lo_min > lo_max:
+        return
     diag_index = _PositionIndex(diag_pos)
     first_seen_pairs = _FirstSeenPairFilter()
     if stats is not None and readers_by_partition is not None:
@@ -689,36 +921,50 @@ def _add_hdf5_segment_values(
                 stats.peak_chunk_rows = max(stats.peak_chunk_rows, int(chunk.lo.size))
 
             filter_start = time.perf_counter()
-            eligible = (chunk.lo <= snp_last) & (chunk.hi <= snp_top)
-            if include_snp_first:
-                eligible &= chunk.lo >= snp_first
-            else:
-                eligible &= chunk.lo > snp_first
-            if stats is not None:
-                stats.chunk_filter_seconds += time.perf_counter() - filter_start
-                stats.rows_after_filter += int(np.count_nonzero(eligible))
-            if not np.any(eligible):
+            if chunk.lo.size == 0:
+                if stats is not None:
+                    stats.chunk_filter_seconds += time.perf_counter() - filter_start
                 continue
-
-            row_lo = chunk.lo[eligible]
-            row_hi = chunk.hi[eligible]
-            row_shrink = chunk.shrink_ld[eligible]
+            # iter_rows already restricted lo to [max(active_min_lo, lo_min), lo_max]
+            # which is within [min_eligible_lo, snp_last], so only hi <= snp_top
+            # needs checking on canonical chunks.
+            if int(chunk.hi.max()) <= snp_top:
+                row_lo = chunk.lo
+                row_hi = chunk.hi
+                row_shrink = chunk.shrink_ld
+                if stats is not None:
+                    stats.chunk_filter_seconds += time.perf_counter() - filter_start
+                    stats.rows_after_filter += int(row_lo.size)
+            else:
+                eligible = chunk.hi <= snp_top
+                if stats is not None:
+                    stats.chunk_filter_seconds += time.perf_counter() - filter_start
+                    stats.rows_after_filter += int(np.count_nonzero(eligible))
+                if not np.any(eligible):
+                    continue
+                row_lo = chunk.lo[eligible]
+                row_hi = chunk.hi[eligible]
+                row_shrink = chunk.shrink_ld[eligible]
 
             dedup_start = time.perf_counter()
             first_seen = first_seen_pairs.mask(
-                row_lo, row_hi, remember_from=later_min_lo[partition_index + 1]
+                row_lo,
+                row_hi,
+                remember_from=later_min_lo[partition_index + 1],
+                sorted_input=True,
             )
             if stats is not None:
                 stats.dedup_seconds += time.perf_counter() - dedup_start
-                stats.duplicate_rows_skipped += int(
-                    row_lo.size - np.count_nonzero(first_seen)
-                )
-            if not np.any(first_seen):
-                continue
-
-            row_lo = row_lo[first_seen]
-            row_hi = row_hi[first_seen]
-            row_shrink = row_shrink[first_seen]
+            if first_seen is not None:
+                kept_count = int(np.count_nonzero(first_seen))
+                if stats is not None:
+                    stats.duplicate_rows_skipped += int(row_lo.size - kept_count)
+                if kept_count == 0:
+                    continue
+                if kept_count < row_lo.size:
+                    row_lo = row_lo[first_seen]
+                    row_hi = row_hi[first_seen]
+                    row_shrink = row_shrink[first_seen]
             if stats is not None:
                 kept = int(row_lo.size)
                 stats.candidate_rows += kept
@@ -768,7 +1014,10 @@ class _FirstSeenPairFilter:
             pairs[:, 0] = lo
             pairs[:, 1] = hi
             return pairs.view("V16").ravel()
-        return (lo.astype(np.uint64) << np.uint64(32)) | hi.astype(np.uint64)
+        return np.asarray(
+            (lo.astype(np.uint64) << np.uint64(32)) | hi.astype(np.uint64),
+            dtype=np.uint64,
+        )
 
     def _widen(self) -> None:
         packed = self._seen
@@ -791,41 +1040,79 @@ class _FirstSeenPairFilter:
             self._seen = seen[cut:]
 
     def mask(
-        self, lo: np.ndarray, hi: np.ndarray, *, remember_from: int | None = None
+        self,
+        lo: np.ndarray,
+        hi: np.ndarray,
+        *,
+        remember_from: int | None = None,
+        sorted_input: bool = False,
     ) -> np.ndarray:
         """Return the rows of this chunk to keep, and remember them.
 
         With *remember_from*, only kept rows with ``lo >= remember_from`` are
-        remembered; ``None`` remembers every kept row.
+        remembered; ``None`` remembers every kept row.  When *sorted_input* is
+        true, ``(lo, hi)`` must be sorted non-decreasing so membership and
+        merging use O(n + m) linear passes instead of binary search + sort.
         """
         if lo.size == 0:
             return np.ones(0, dtype=bool)
-        if not self._wide and (
-            int(min(lo.min(), hi.min())) < 0
-            or int(max(lo.max(), hi.max())) >= _PACKED_PAIR_LIMIT
-        ):
-            self._widen()
-        keys = self._keys(lo, hi)
-        keep = np.ones(lo.size, dtype=bool)
         seen = self._seen
-        if seen.size:
-            if self._wide:
-                # Void keys have no ordering ufuncs; look every row up.
-                maybe = np.arange(keys.size)
+        # Fast path: nothing seen yet and nothing needs to be remembered.
+        if seen.size == 0 and remember_from is not None:
+            max_lo = int(lo[-1]) if sorted_input else int(lo.max())
+            if max_lo < remember_from:
+                return np.ones(lo.size, dtype=bool)
+        if not self._wide:
+            if sorted_input:
+                lo_min = int(lo[0])
+                lo_max = int(lo[-1])
+                hi_min = int(hi.min())
+                hi_max = int(hi.max())
+                needs_wide = (
+                    min(lo_min, hi_min) < 0
+                    or max(lo_max, hi_max) >= _PACKED_PAIR_LIMIT
+                )
             else:
-                # Only rows inside the kept key range can repeat a pair.
-                maybe = np.flatnonzero((keys >= seen[0]) & (keys <= seen[-1]))
-            if maybe.size:
-                candidates = keys[maybe]
-                found = np.minimum(np.searchsorted(seen, candidates), seen.size - 1)
-                keep[maybe] = seen[found] != candidates
+                needs_wide = (
+                    int(min(lo.min(), hi.min())) < 0
+                    or int(max(lo.max(), hi.max())) >= _PACKED_PAIR_LIMIT
+                )
+            if needs_wide:
+                self._widen()
+                seen = self._seen
+        keys = self._keys(lo, hi)
+        if seen.size:
+            if not self._wide and sorted_input:
+                keep = _first_seen_sorted_u64_impl(seen, keys)
+            else:
+                keep = np.ones(lo.size, dtype=bool)
+                if self._wide:
+                    # Void keys have no ordering ufuncs; look every row up.
+                    maybe = np.arange(keys.size)
+                else:
+                    # Only rows inside the kept key range can repeat a pair.
+                    maybe = np.flatnonzero((keys >= seen[0]) & (keys <= seen[-1]))
+                if maybe.size:
+                    candidates = keys[maybe]
+                    found = np.minimum(np.searchsorted(seen, candidates), seen.size - 1)
+                    keep[maybe] = seen[found] != candidates
+        else:
+            keep = np.ones(lo.size, dtype=bool)
         remember = keep if remember_from is None else keep & (lo >= remember_from)
         if not remember.any():
             return keep
         new_keys = keys if remember.all() else keys[remember]
-        if seen.size:
-            new_keys = np.concatenate((seen, new_keys))
-        self._seen = np.sort(new_keys, kind="stable")
+        if not self._wide and sorted_input:
+            if seen.size == 0:
+                self._seen = new_keys.copy()
+            elif int(seen[-1]) < int(new_keys[0]):
+                self._seen = np.concatenate((seen, new_keys))
+            else:
+                self._seen = _merge_sorted_u64_impl(seen, new_keys)
+        else:
+            if seen.size:
+                new_keys = np.concatenate((seen, new_keys))
+            self._seen = np.sort(new_keys, kind="stable")
         return keep
 
 
@@ -843,46 +1130,38 @@ def _add_row_chunk_values(
 
     *diag_index* indexes the diagonal positions that *diag_val* holds values for.
     """
+    if row_lo.size == 0 or diag_val.size == 0:
+        return
     normalize_start = time.perf_counter()
-    diag_lo_idx, lo_found = diag_index.lookup(row_lo)
-    diag_hi_idx, hi_found = diag_index.lookup(row_hi)
-    has_diag = lo_found & hi_found
-    if not np.any(has_diag):
-        if stats is not None:
-            stats.normalize_seconds += time.perf_counter() - normalize_start
-        return
-
-    row_lo = row_lo[has_diag]
-    row_hi = row_hi[has_diag]
-    row_shrink = row_shrink[has_diag]
-    diag_lo = diag_val[diag_lo_idx[has_diag]]
-    diag_hi = diag_val[diag_hi_idx[has_diag]]
-    positive = (diag_lo > 0.0) & (diag_hi > 0.0)
-    if not np.any(positive):
-        if stats is not None:
-            stats.normalize_seconds += time.perf_counter() - normalize_start
-        return
-
-    row_lo = row_lo[positive]
-    row_hi = row_hi[positive]
-    r2 = (
-        row_shrink[positive]
-        * row_shrink[positive]
-        / (diag_lo[positive] * diag_hi[positive])
-    )
+    diag_table = diag_index._table
+    acc_table = accumulator._index._table
+    if diag_table is not None and acc_table is not None:
+        normalized = _accumulate_chunk_dense_tables_impl(
+            row_lo,
+            row_hi,
+            row_shrink,
+            diag_table,
+            diag_index._base,
+            diag_val,
+            acc_table,
+            accumulator._index._base,
+            accumulator.sum_vert,
+            accumulator.sum_horiz,
+        )
+    else:
+        normalized = _accumulate_chunk_bsearch_impl(
+            row_lo,
+            row_hi,
+            row_shrink,
+            diag_index.positions.astype(np.int64, copy=False),
+            diag_val,
+            accumulator.loci,
+            accumulator.sum_vert,
+            accumulator.sum_horiz,
+        )
     if stats is not None:
-        stats.normalized_rows += int(r2.size)
+        stats.normalized_rows += int(normalized)
         stats.normalize_seconds += time.perf_counter() - normalize_start
-
-    vertical_start = time.perf_counter()
-    accumulator.add_vertical(row_lo, r2)
-    if stats is not None:
-        stats.vertical_seconds += time.perf_counter() - vertical_start
-
-    horizontal_start = time.perf_counter()
-    accumulator.add_horizontal(row_hi, r2)
-    if stats is not None:
-        stats.horizontal_seconds += time.perf_counter() - horizontal_start
 
 
 class LocalSearch:
@@ -1356,12 +1635,17 @@ class LocalSearch:
 
         loci = np.asarray(precomputed_loci, dtype=np.int64)
         accumulator = DenseLocalSearchAccumulator(loci, self.precompute_stats)
+        min_eligible_lo = (
+            self.snp_first if self.initial_breakpoint_index == 0 else self.snp_first + 1
+        )
         for segment in planned_segments:
             segment_loci = loci[segment.loci_start : segment.loci_stop]
             if segment_loci.size == 0:
                 continue
-            lo_min = int(segment_loci[0])
-            lo_max = int(segment_loci[-1])
+            lo_min = max(int(segment_loci[0]), min_eligible_lo)
+            lo_max = min(int(segment_loci[-1]), self.snp_last)
+            if lo_min > lo_max:
+                continue
             # This planning pass only ever builds segments from
             # LocalSearchPartition (see the sibling HDF5-chunked pass below).
             active_partition_list = cast(
@@ -1542,9 +1826,17 @@ class LocalSearch:
 
         loci = np.asarray(precomputed_loci, dtype=np.int64)
         accumulator = DenseLocalSearchAccumulator(loci, self.precompute_stats)
+        min_eligible_lo = (
+            self.snp_first if self.initial_breakpoint_index == 0 else self.snp_first + 1
+        )
         for segment in planned_segments:
             segment_loci = loci[segment.loci_start : segment.loci_stop]
             if segment_loci.size == 0:
+                continue
+            if (
+                max(int(segment_loci[0]), min_eligible_lo)
+                > min(int(segment_loci[-1]), self.snp_last)
+            ):
                 continue
             # This planning pass only ever builds segments from
             # LocalSearchHDF5Partition (see the sibling array-based pass above).

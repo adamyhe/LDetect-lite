@@ -19,12 +19,14 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterator
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
 
 from ldetect_lite.io.covariance_hdf5 import open_covariance_reader
 from ldetect_lite.io.partitions import CovarianceStore, read_partitions
+from ldetect_lite.local_search import _PositionIndex
 
 CATEGORY_ORDER = ("left", "across", "right")
 CATEGORY_COLORS = {
@@ -91,6 +93,7 @@ def r2_with_mask(
     shrink_ld: np.ndarray,
     diag_pos: np.ndarray,
     diag_val: np.ndarray,
+    diag_index: _PositionIndex | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """r^2 for each pair, aligned with the input, plus a validity mask.
 
@@ -103,10 +106,18 @@ def r2_with_mask(
     if n == 0 or diag_pos.size == 0:
         return values, np.zeros(n, dtype=bool)
 
-    lo_idx = np.minimum(np.searchsorted(diag_pos, lo), diag_pos.size - 1)
-    hi_idx = np.minimum(np.searchsorted(diag_pos, hi), diag_pos.size - 1)
-    valid = (diag_pos[lo_idx] == lo) & (diag_pos[hi_idx] == hi)
-    denom = diag_val[lo_idx] * diag_val[hi_idx]
+    if diag_index is not None:
+        lo_idx, lo_ok = diag_index.lookup(lo)
+        hi_idx, hi_ok = diag_index.lookup(hi)
+        valid = lo_ok & hi_ok
+        safe_lo = np.where(valid, lo_idx, 0)
+        safe_hi = np.where(valid, hi_idx, 0)
+        denom = diag_val[safe_lo] * diag_val[safe_hi]
+    else:
+        lo_idx = np.minimum(np.searchsorted(diag_pos, lo), diag_pos.size - 1)
+        hi_idx = np.minimum(np.searchsorted(diag_pos, hi), diag_pos.size - 1)
+        valid = (diag_pos[lo_idx] == lo) & (diag_pos[hi_idx] == hi)
+        denom = diag_val[lo_idx] * diag_val[hi_idx]
     valid &= denom > 0.0
     shrink = np.asarray(shrink_ld, dtype=np.float64)
     np.divide(shrink * shrink, denom, out=values, where=valid)
@@ -160,7 +171,59 @@ class BottomKSampler:
         self.seen += n
         if self.limit == 0:
             return
-        keys = self._rng.random(n)
+        t = self._threshold
+        if t < 0.25 and n >= 1024:
+            if t <= 0.0:
+                return
+            # Geometric-skip sampling: indices where Uniform(0,1) < t occur at
+            # i.i.d. Geometric(t) gaps, with conditional keys Uniform(0, t).
+            pos = -1
+            picked_chunks: list[np.ndarray] = []
+            while True:
+                remaining = n - 1 - pos
+                if remaining <= 0:
+                    break
+                batch = max(16, int(remaining * t * 1.25) + 16)
+                gaps = self._rng.geometric(t, size=batch)
+                locs = pos + np.cumsum(gaps)
+                if int(locs[-1]) < n:
+                    picked_chunks.append(locs)
+                    pos = int(locs[-1])
+                else:
+                    cut = int(np.searchsorted(locs, n, side="left"))
+                    if cut > 0:
+                        picked_chunks.append(locs[:cut])
+                    break
+            if not picked_chunks:
+                return
+            picked = (
+                picked_chunks[0]
+                if len(picked_chunks) == 1
+                else np.concatenate(picked_chunks)
+            )
+            keys = self._rng.uniform(0.0, t, size=picked.size)
+            values = values[picked]
+        else:
+            keys = self._rng.random(n)
+            if t < np.inf:
+                keep = keys < t
+                keys = keys[keep]
+                values = values[keep]
+                if keys.size == 0:
+                    return
+        self._keys.append(keys)
+        self._values.append(values)
+        self._buffered += int(keys.size)
+        if self._buffered > 2 * self.limit:
+            self._compact()
+
+    def extend_with_keys(
+        self, keys: np.ndarray, values: np.ndarray, seen: int
+    ) -> None:
+        """Merge a pre-sampled bottom-k batch ``(keys, values)`` into this sampler."""
+        self.seen += seen
+        if self.limit == 0 or keys.size == 0:
+            return
         if self._threshold < np.inf:
             keep = keys < self._threshold
             keys = keys[keep]
@@ -172,6 +235,13 @@ class BottomKSampler:
         self._buffered += int(keys.size)
         if self._buffered > 2 * self.limit:
             self._compact()
+
+    def kept_arrays(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return compacted ``(keys, values)`` arrays for cross-worker merging."""
+        self._compact()
+        if not self._keys:
+            return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+        return self._keys[0], self._values[0]
 
     def _compact(self) -> None:
         if len(self._keys) > 1:
@@ -219,6 +289,56 @@ def window_row_bounds(
     return lower_min, min(lower_max, right), include_lower_min
 
 
+def _sample_boundaries_worker(
+    args: tuple[
+        list[int],
+        list[tuple[int, int]],
+        Path,
+        str,
+        int,
+        int,
+        np.random.SeedSequence,
+        int,
+        np.ndarray,
+        np.ndarray,
+    ],
+) -> dict[str, tuple[np.ndarray, np.ndarray, int]]:
+    (
+        boundaries,
+        partitions,
+        store_root,
+        name,
+        window_bp,
+        sample_limit,
+        seed_seq,
+        chunk_rows,
+        diag_pos,
+        diag_val,
+    ) = args
+    store = CovarianceStore(root=store_root)
+    rng = np.random.default_rng(seed_seq)
+    samplers = {
+        category: BottomKSampler(sample_limit, rng) for category in CATEGORY_ORDER
+    }
+    for boundary in boundaries:
+        for category, values in iter_boundary_r2(
+            boundary=boundary,
+            partitions=partitions,
+            store=store,
+            name=name,
+            window_bp=window_bp,
+            diag_pos=diag_pos,
+            diag_val=diag_val,
+            chunk_rows=chunk_rows,
+        ):
+            samplers[category].extend(values)
+    out: dict[str, tuple[np.ndarray, np.ndarray, int]] = {}
+    for category in CATEGORY_ORDER:
+        keys, vals = samplers[category].kept_arrays()
+        out[category] = (keys, vals, samplers[category].seen)
+    return out
+
+
 def chromosome_separation_samples(
     *,
     boundaries: list[int],
@@ -228,6 +348,7 @@ def chromosome_separation_samples(
     sample_limit: int = 200_000,
     seed: int = 1,
     chunk_rows: int = 1_000_000,
+    workers: int = 1,
 ) -> SeparationSamples:
     """Randomly sample r^2 values per category, aggregated across every
     boundary in *boundaries* (a chromosome's own computed breakpoints).
@@ -235,7 +356,7 @@ def chromosome_separation_samples(
     Sampling bounds memory for chromosomes with many breakpoints and/or dense
     covariance data; each category's sample is a uniform random subset
     (capped at *sample_limit*) of every matching pair seen, deterministic for
-    a given *seed*.
+    a given *seed* and *workers*.
     """
     samples: SeparationSamples = {"left": [], "across": [], "right": []}
     if not boundaries:
@@ -245,6 +366,39 @@ def chromosome_separation_samples(
     diag_pos, diag_val = read_diagonal_index(name, store, partitions)
     if diag_pos.size == 0:
         raise RuntimeError(f"No diagonal rows found for {name} in {store.root}")
+
+    n_workers = max(1, int(workers))
+    if n_workers > 1 and len(boundaries) > 1:
+        n_tasks = min(n_workers, len(boundaries))
+        chunks: list[list[int]] = [[] for _ in range(n_tasks)]
+        for i, b in enumerate(boundaries):
+            chunks[i % n_tasks].append(b)
+        child_seeds = np.random.SeedSequence(seed).spawn(n_tasks)
+        task_args = [
+            (
+                chunk_bounds,
+                partitions,
+                store.root,
+                name,
+                window_bp,
+                sample_limit,
+                child_seed,
+                chunk_rows,
+                diag_pos,
+                diag_val,
+            )
+            for chunk_bounds, child_seed in zip(chunks, child_seeds, strict=True)
+        ]
+        merged = {
+            category: BottomKSampler(sample_limit, np.random.default_rng(seed))
+            for category in CATEGORY_ORDER
+        }
+        with ProcessPoolExecutor(max_workers=n_tasks) as pool:
+            for partial in pool.map(_sample_boundaries_worker, task_args):
+                for category in CATEGORY_ORDER:
+                    keys, vals, seen = partial[category]
+                    merged[category].extend_with_keys(keys, vals, seen)
+        return {category: merged[category].sample() for category in CATEGORY_ORDER}
 
     rng = np.random.default_rng(seed)
     samplers = {
@@ -291,6 +445,7 @@ def iter_boundary_r2(
     d1 = int(np.searchsorted(diag_pos, right, side="right"))
     win_pos = diag_pos[d0:d1]
     win_val = diag_val[d0:d1]
+    win_index = _PositionIndex(win_pos)
 
     for p_index, (start, end) in enumerate(partitions):
         if end < left or start > right:
@@ -321,7 +476,12 @@ def iter_boundary_r2(
                     continue
                 lo, hi = lo[pairs], hi[pairs]
                 values, valid = r2_with_mask(
-                    lo, hi, chunk.shrink_ld[pairs], win_pos, win_val
+                    lo,
+                    hi,
+                    chunk.shrink_ld[pairs],
+                    win_pos,
+                    win_val,
+                    diag_index=win_index,
                 )
                 hi_left = hi < boundary
                 lo_right = lo >= boundary

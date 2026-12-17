@@ -337,7 +337,18 @@ def _calc_partition(
     from ldetect_lite.shrinkage import calc_covariance
 
     region = f"{chrom}:{start}-{end}"
-    sidecar = CovarianceSidecarAccumulator() if vector_plan is not None else None
+    sidecar: CovarianceSidecarAccumulator | None = None
+    if vector_plan is not None:
+        sidecar = CovarianceSidecarAccumulator()
+        if snp_last is not None:
+            sidecar.configure_streaming(
+                end=vector_plan.end,
+                next_start=vector_plan.next_start,
+                snp_last=snp_last,
+                center_lower_bound=vector_plan.center_lower_bound,
+                center_lower_inclusive=vector_plan.center_lower_inclusive,
+                checkpoint=vector_plan.checkpoint,
+            )
     calc_covariance(
         vcf_path=Path(reference_panel),
         region=region,
@@ -756,6 +767,7 @@ def _run(args: argparse.Namespace) -> int:
             store=store,
             name=chrom,
             window_bp=args.ld_neighborhood_window_bp,
+            workers=args.workers,
         )
         write_separation_boxplot(
             neighborhood_path,

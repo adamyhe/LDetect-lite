@@ -149,3 +149,76 @@ def test_single_pass_fallback_marks_sidecar_invalid(
             center_lower_bound=100,
             center_lower_inclusive=True,
         )
+
+
+def test_streaming_sidecar_matches_buffered_without_retaining_chunks() -> None:
+    diag_pos = np.array([100, 200, 300, 400], dtype=np.int64)
+    diag_val = np.array([0.8, 0.9, 0.7, 0.6], dtype=np.float64)
+    chunks = [
+        CovarianceRowChunk(
+            lo=np.array([100, 100, 200], dtype=np.int32),
+            hi=np.array([100, 300, 200], dtype=np.int32),
+            shrink_ld=np.array([0.8, 0.3, 0.9]),
+        ),
+        CovarianceRowChunk(
+            lo=np.array([200, 300, 400], dtype=np.int32),
+            hi=np.array([400, 300, 400], dtype=np.int32),
+            shrink_ld=np.array([0.25, 0.7, 0.6]),
+        ),
+    ]
+
+    buffered = CovarianceSidecarAccumulator()
+    buffered.set_diagonals(diag_pos, diag_val)
+    list(buffered.wrap(iter(chunks)))
+    expected = buffered.finalize_vector(
+        end=400,
+        next_start=None,
+        snp_last=400,
+        center_lower_bound=100,
+        center_lower_inclusive=True,
+    )
+
+    streaming = CovarianceSidecarAccumulator()
+    streaming.configure_streaming(
+        end=400,
+        next_start=None,
+        snp_last=400,
+        center_lower_bound=100,
+        center_lower_inclusive=True,
+    )
+    streaming.set_diagonals(diag_pos, diag_val)
+    list(streaming.wrap(iter(chunks)))
+    actual = streaming.finalize_vector(
+        end=400,
+        next_start=None,
+        snp_last=400,
+        center_lower_bound=100,
+        center_lower_inclusive=True,
+    )
+
+    assert streaming._buffered == []
+    np.testing.assert_array_equal(actual.loci, expected.loci)
+    np.testing.assert_array_equal(actual.sum_loci, expected.sum_loci)
+    np.testing.assert_array_equal(actual.sum_values, expected.sum_values)
+
+
+def test_streaming_sidecar_marks_invalid_on_unmatched_lo() -> None:
+    sidecar = CovarianceSidecarAccumulator()
+    sidecar.configure_streaming(
+        end=400,
+        next_start=None,
+        snp_last=400,
+        center_lower_bound=100,
+        center_lower_inclusive=True,
+    )
+    sidecar.set_diagonals(
+        np.array([100, 300], dtype=np.int64),
+        np.array([0.8, 0.7], dtype=np.float64),
+    )
+    chunk = CovarianceRowChunk(
+        lo=np.array([200], dtype=np.int32),
+        hi=np.array([300], dtype=np.int32),
+        shrink_ld=np.array([0.2]),
+    )
+    list(sidecar.wrap(iter([chunk])))
+    assert sidecar.invalid

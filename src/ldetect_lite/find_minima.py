@@ -29,13 +29,14 @@ class FlexibleBoundedAccessor:
         min_ind: int,
         max_ind: int,
         invert: bool,
+        cache: dict[int, int] | None = None,
     ) -> None:
         self.data = data
         self.f = f
         self.min_ind = min_ind
         self.max_ind = max_ind
         self._invert = invert
-        self._cache: dict[int, int] = {}
+        self._cache: dict[int, int] = cache if cache is not None else {}
 
     def __getitem__(self, i: int) -> int:
         if i < self.min_ind or i > self.max_ind:
@@ -59,6 +60,7 @@ def _find_end(
     val: int,
     max_srch_val: float = float("inf"),
     max_workers: int = 1,
+    cache: dict[int, int] | None = None,
 ) -> int:
     """Exponential search upward for the smallest x where f(data, x) < val.
 
@@ -72,7 +74,12 @@ def _find_end(
     while True:
         if x >= max_srch_val:
             raise ValueError(f"Max search value {max_srch_val} exceeded")
-        if f(data, x) < val:
+        count = cache.get(x) if cache is not None else None
+        if count is None:
+            count = f(data, x)
+            if cache is not None:
+                cache[x] = count
+        if count < val:
             return x
         x *= 2
 
@@ -190,18 +197,35 @@ def custom_binary_search_with_trackback(
     """
     log_msg("Starting custom_binary_search_with_trackback")
 
+    # Share one width -> minima-count cache across exponential search, binary
+    # search, and trackback so previously evaluated widths (such as end_v // 2,
+    # the first binary-search probe, or widths probed near the boundary) are
+    # never convolved twice.
+    width_cache: dict[int, int] = {}
     end_v = _find_end(
-        np_init_array, f, init_search_location, srch_val, max_workers=search_workers
+        np_init_array,
+        f,
+        init_search_location,
+        srch_val,
+        max_workers=search_workers,
+        cache=width_cache,
     )
     log_msg(f"Exponential search end: {end_v}")
 
-    binary_wrapper = FlexibleBoundedAccessor(np_init_array, f, 0, end_v, invert=True)
+    binary_wrapper = FlexibleBoundedAccessor(
+        np_init_array, f, 0, end_v, invert=True, cache=width_cache
+    )
     found_width_raw = find_le_ind(binary_wrapper, srch_val)
     found_width = end_v - found_width_raw
     log_msg(f"Binary search found_width: {found_width}")
 
     trackback_wrapper = FlexibleBoundedAccessor(
-        np_init_array, trackback_f or f, 0, end_v, invert=True
+        np_init_array,
+        trackback_f or f,
+        0,
+        end_v,
+        invert=True,
+        cache=width_cache,
     )
     found_width_trackback_raw = _trackback(
         trackback_wrapper,

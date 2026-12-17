@@ -5,7 +5,7 @@ from __future__ import annotations
 import decimal
 from bisect import bisect_left
 
-from ldetect_lite._util.covariance_array import metric_from_files
+from ldetect_lite._util.covariance_array import OwnedIndex, metric_from_files
 from ldetect_lite._util.logging import log_debug, log_msg
 from ldetect_lite.io.covariance import (
     Matrix,
@@ -45,6 +45,7 @@ class Metric:
         snp_last: int = -1,
         use_decimal: bool = False,
         workers: int = 1,
+        owned_index: OwnedIndex | None = None,
     ) -> None:
         if use_decimal:
             decimal.getcontext().prec = _PREC
@@ -54,6 +55,7 @@ class Metric:
         self.breakpoints = breakpoints
         self.use_decimal = use_decimal
         self.workers = max(1, int(workers))
+        self.owned_index = owned_index
 
         self.matrix: Matrix = {}
         self.locus_list: list[int] = []
@@ -100,6 +102,7 @@ class Metric:
             self.snp_last,
             self.breakpoints,
             workers=self.workers,
+            owned_index=self.owned_index,
         )
         log_msg(f"Metric done: sum={metric['sum']}, N_zero={metric['N_zero']}")
         self.metric = metric
