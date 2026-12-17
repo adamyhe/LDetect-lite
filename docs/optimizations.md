@@ -581,3 +581,37 @@ Peak RSS per process rose by about 50 MB (`--workers 4`: 355 MB to 412 MB; seria
 **CLI:** no change.
 
 ---
+
+## 24. Base pipeline optimization batch (v0.5.4)
+
+**Affected code:** `io/covariance_hdf5.py`, `_util/covariance_array.py`, `metric.py`, `local_search.py`, `find_minima.py`, `pipeline.py`, `_util/vector_array.py`, `_util/covariance_sidecars.py`, `shrinkage.py`, `ld_neighborhood.py`, `_cli/cmd_run.py`
+
+A targeted pass across the remaining Step 2–5 bottlenecks on `main`:
+
+- **HDF5 reader & cross-cutting I/O:** `_position_array` returns immediately on already-`int32` arrays instead of scanning `min()`/`max()` on every chunk; `HDF5CovariancePartitionReader` caches `lo_values`/`lo_offsets` per open handle and pre-clamps `iter_owned_rows` for a zero-copy fast path when all `hi` endpoints are in range.
+- **Step 4 local search:** Segment reads are clipped to `[snp_first, snp_last]` (skipping segments wholly outside the search interval, eliminating ~50% of HDF5 row reads across overlapping breakpoint windows). Chunk normalization, dense position-table lookup (caching `lo` per run), and vertical/horizontal accumulation are fused into Numba kernels (`_accumulate_chunk_dense_tables_impl` / `_accumulate_chunk_bsearch_impl`), replacing per-chunk `np.argsort` and intermediate NumPy array copies. `_FirstSeenPairFilter` adds a `sorted_input=True` Numba two-pointer scan and linear sorted merge instead of binary search + re-sorting on every chunk.
+- **Step 4 streaming metric:** Writers persist `max_hi` as an HDF5 partition attribute so `metric_from_files` skips breakpoint-free partitions entirely (falling back safely on legacy caches without `max_hi`). Partition `lo` reads are clipped to the last crossable breakpoint, single-breakpoint chunks use a direct comparison fast path instead of `searchsorted`, `covariance/shrink_ld` (82% of HDF5 payload) is lazily read only for the sub-slice covering crossing rows, and `find_breakpoints` reuses a single chromosome `OwnedIndex` across all streaming metric passes.
+- **Step 4 filter-width search:** One width-to-minima-count cache is shared across exponential search, binary search, and trackback, and `find_breakpoints` caches `filtered_minima_ind` for evaluated widths to skip the redundant final convolution at `found_width`. *(Tiled/register-blocked rewrites of `_convolve1d_reflect` were benchmarked and ruled out: the existing kernel already saturates single-core AVX2 FMA throughput at ~0.26 s for N=233k, W=9k.)*
+- **Step 2/3 fused sidecar & bitpacked kernel:** `_accumulate_vector_chunk` uses a fused Numba kernel (two-pointer `lo`, same-grid `diag_pos == loci` fast path, direct left-to-right accumulation replacing `np.argsort`). `CovarianceSidecarAccumulator.configure_streaming()` streams chunks during Step 2 instead of buffering full partitions in RAM, falling back cleanly if any `lo` lacks a diagonal entry. `_pairwise_ld_compact_chunk_bitpacked_impl` adds bit-exact `math.exp()` skips (cutoff pre-check on `d_naive`, `df == 0`, repeated `gpos_j`), and trusted single-pass writes pass `assume_sorted_unique=True`.
+- **Step 5 LD-neighborhood plot:** `chromosome_separation_samples` parallelizes across boundaries using `--workers`, `r2_with_mask` uses dense `_PositionIndex` lookups, and `BottomKSampler` uses geometric-skip sampling once full (same uniform distribution, deterministic for a given seed and worker count).
+
+**Exactness:** On 1000G EUR chr21, the breakpoint JSON and BED are byte-identical to `4d4dde5` and reproduce the published Berisa & Pickrell EUR chr21 blocks exactly (24/24 blocks, 0 bp offset, `bp_jaccard=1.0`). The 233,282-SNP vector matches positions identically (`max_abs_diff = 1.21e-13`, `max_rel_diff = 2.47e-15`, from sequential left-to-right vs. pairwise `reduceat` summation). All toy chr2 exactness checks pass (`max_abs_diff = 2.78e-17` covariance, `5.68e-14` vector, exact breakpoints and BED).
+
+**Measured impact** (16-core local workstation, A/B against `4d4dde5` on the same GT-only BCF, EUR chr21 `--workers 4 --generate-ld-neighborhood-plot`):
+
+| Metric / Phase | Before (`4d4dde5`) | After (v0.5.4) | Speedup |
+|---|---:|---:|---:|
+| Clean run wall time | 31.05 s | 18.06 s | 1.72x |
+| Clean run peak RSS (parent) | 476 MiB | 386 MiB | -19% |
+| Cached rerun wall time | 19.52 s | 10.29 s | 1.90x |
+| Step 2 (cov + fused vector) | 12 s | 8 s | 1.50x |
+| Filter-width search | 3 s | 2 s | 1.50x |
+| Fourier + final metric (2 passes) | 2–3 s | ~1 s | ~2.5x |
+| Local search (`fourier_ls`, 23 bps) | 6.46 s (clean) / 6.12 s (cached) | 2.81 s / 2.65 s | 2.30x |
+| LD-neighborhood plot | 5 s | 1–2 s | ~2.5–5x |
+
+On the toy chr2 function benchmark (`benchmark_functions.py`, median of 5 repeats): `matrix_to_vector` 21.6 ms -> 9.4 ms (2.31x), `find_minima` 94.7 ms -> 85.8 ms (1.10x).
+
+**CLI:** no change.
+
+---

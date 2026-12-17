@@ -25,6 +25,57 @@ so memory and compute stay bounded on whole chromosomes.
 - To merge: the branch forked from v0.5.1, so it needs rebasing onto the
   v0.5.3 Step 2/Step 4 changes (`pipeline.py` and `cmd_run.py` both changed),
   then a genome-scale run comparing DP blocks with `fourier_ls`.
+- Planned DP optimizations (on `dp-ld-splitter`, before or after merge):
+  - **Fused, parallel weight pass + single-pass `max_r2`:** Replace per-row
+    chromosome-wide `diag_pos`/`cut_pos` binary searches, per-chunk
+    `unique_loci`, and `np.add.at` into the dense `W` matrix with a fused
+    Numba chunk kernel (two-pointer `lo`, monotonic `t2` scan for `hi`,
+    crossing-first before `r²` normalization, L2-resident per-partition
+    accumulation) parallelized across partitions. For `max_r2 < 1.0`,
+    accumulate `W` in one pass while recording forbidden cuts and merge
+    affected meta-node rows/columns afterwards instead of doing a second full
+    HDF5 pass; replace `_apply_max_r2_constraint`'s quadratic loop with a
+    difference-array sweep.
+  - **Exact active-LD-band + monotonic-deque recurrence:** Exploit the finite
+    genetic-distance cutoff (`L[p, j+1] == 0` past LD reach) by tracking the
+    provably non-decreasing `active_start[j]`, evaluating the constant-cost
+    prefix via an O(1)-amortized monotonic deque over `C[k-1, :]` and only
+    scanning the active LD tail. Track `last_row[j]` (`min_size`/`min_size_bp`),
+    use a rolling 2-row `C` and `int32` `best_start`, and drop `fastmath=True`
+    from `_dp` where `np.isfinite` is checked.
+  - **Ragged/banded `W` and `E`:** Store only non-zero LD bands per row to cut
+    chr2 DP memory from ~1.35 GiB to ~15–30 MB and unlock denser WGS panels
+    and `candidate_mode="all"`.
+
+### Base pipeline optimization batch (`main`)
+
+Completed on `main` (see [`CHANGELOG.md`](CHANGELOG.md) `[Unreleased]`):
+
+- **HDF5 reader & cross-cutting I/O:** O(1) `int32` fast path in
+  `_position_array`, pre-clamped zero-copy `iter_owned_rows`, and cached
+  `lo_values`/`lo_offsets` indexes on `HDF5CovariancePartitionReader`.
+- **Step 4 local search:** Segment reads clipped to `[snp_first, snp_last]`
+  (skipping out-of-window segments), fused Numba chunk normalize/lookup/
+  accumulate kernel replacing multi-array NumPy passes and `np.argsort`, and
+  sorted-in-sorted two-pointer dedupe + linear merge in `_FirstSeenPairFilter`.
+- **Step 4 streaming metric:** Persisted `max_hi` HDF5 attribute to skip
+  breakpoint-free partitions, `lower_max` clipping to the last crossable
+  breakpoint, lazy `shrink_ld` sub-slice reads with a single-breakpoint fast
+  path, and shared `OwnedIndex` across metric passes in `find_breakpoints`.
+- **Step 4 filter-width search:** Shared width cache across exponential
+  search, binary search, and trackback, plus caching `filtered_minima_ind`
+  for evaluated widths to skip the final redundant convolution at
+  `found_width`. *(Tiled/register-blocked rewrites of `_convolve1d_reflect`
+  were benchmarked and ruled out: the existing kernel already saturates
+  single-core AVX2 FMA throughput at ~0.26 s for N=233k, W=9k.)*
+- **Step 2/3 fused sidecar & bitpacked kernel:** Streaming
+  `CovarianceSidecarAccumulator` (no full-partition chunk buffering), Numba
+  `_accumulate_vector_chunk` (two-pointer `lo`, same-grid fast path, no
+  `np.argsort`), bit-exact `math.exp()` skips in the bitpacked kernel, and
+  `assume_sorted_unique=True` for trusted single-pass HDF5 writes.
+- **Step 5 LD-neighborhood plot:** Multi-worker boundary sampling wired to
+  `--workers`, dense `_PositionIndex` lookups in `r2_with_mask`, and
+  geometric-skip sampling in `BottomKSampler` once full.
 
 ### Whole-genome runtime benchmark (`dp-ld-splitter` branch)
 
@@ -51,6 +102,10 @@ on all 22 autosomes, with CPU-seconds as the main metric.
 
 ## Planned
 
+- **Python 3.15 support.** Add `Programming Language :: Python :: 3.15` and
+  `"3.15"` to `.github/workflows/tests.yml` once `h5py` and `cyvcf2` publish
+  `cp315` wheels on PyPI (currently blocked on `h5py==3.16.0` and
+  `cyvcf2==0.35.1` having no `cp315` wheels).
 - **Array-backed multi-partition local search.** Multi-partition windows and
   `--high-precision` still use the dictionary path, because the array path
   doesn't yet reproduce the legacy multi-partition locus list
