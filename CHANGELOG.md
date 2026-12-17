@@ -7,7 +7,71 @@ details and measurements for each optimization are in
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-16
+
 ### Performance
+- HDF5 covariance I/O (`io/covariance_hdf5.py`, `_util/covariance_array.py`,
+  `_util/vector_array.py`): `_position_array` returns immediately on `int32`
+  arrays instead of scanning `min()`/`max()` on every chunk;
+  `HDF5CovariancePartitionReader` caches `lo_values`/`lo_offsets` per open
+  handle and pre-clamps `iter_owned_rows` for a zero-copy fast path when all
+  chunk `hi` endpoints are in range.
+- Step 4 local search (`local_search.py`):
+  - Clip segment row reads to `[snp_first, snp_last]` and skip segments wholly
+    outside the search interval (eliminates reading and discarding ~50% of
+    HDF5 rows across overlapping breakpoint windows; bit-exact).
+  - Fuse chunk normalization, dense position-table lookup (caching `lo` per
+    run), and vertical/horizontal accumulation into a single Numba kernel,
+    removing per-chunk `np.argsort` and intermediate NumPy array copies.
+  - Add a sorted-input fast path to `_FirstSeenPairFilter` using an O(n + m)
+    Numba two-pointer scan and linear sorted merge instead of binary search +
+    re-sorting on every chunk (~2.4x faster on synthetic 316k-row overlaps).
+- Step 4 streaming metric (`_util/covariance_array.py`, `metric.py`,
+  `pipeline.py`, `io/covariance_hdf5.py`):
+  - Record `max_hi` as an HDF5 partition attribute so `metric_from_files`
+    skips breakpoint-free partitions entirely (falls back safely on existing
+    caches without `max_hi`).
+  - Clip partition `lo` reads to the last crossable breakpoint, use a direct
+    comparison fast path when a chunk spans a single breakpoint, and lazily
+    read only the `covariance/shrink_ld` sub-slice covering crossing rows
+    (bitwise-identical to full-chunk reads).
+  - Reuse one chromosome-wide `OwnedIndex` across all streaming metric passes
+    in `find_breakpoints` instead of re-opening every partition 2–4x.
+- Step 4 filter-width search (`find_minima.py`, `pipeline.py`): share one
+  width-to-minima-count cache across exponential search, binary search, and
+  trackback, and cache `filtered_minima_ind` for evaluated widths so
+  `find_breakpoints` skips the redundant final convolution at `found_width`
+  (bit-exact).
+- Step 2/3 covariance & fused vector (`_util/vector_array.py`,
+  `_util/covariance_sidecars.py`, `shrinkage.py`, `io/covariance_hdf5.py`,
+  `_cli/cmd_run.py`):
+  - Replace `_accumulate_vector_chunk`'s 4x `np.searchsorted` + `np.argsort`
+    with a fused Numba kernel (two-pointer `lo`, same-grid `diag_pos == loci`
+    fast path, direct left-to-right accumulation).
+  - Stream `CovarianceSidecarAccumulator` chunks directly during Step 2 via
+    `configure_streaming()` instead of buffering all partition chunks in RAM
+    (byte-identical vector output; falls back cleanly if a `lo` has no
+    diagonal entry).
+  - Add bit-exact `math.exp()` skips (cutoff pre-check on `d_naive`,
+    `df == 0`, repeated `gpos_j`) in `_pairwise_ld_compact_chunk_bitpacked_impl`,
+    and skip redundant per-chunk sort validation in
+    `write_compact_covariance_partition_hdf5_append` when `calc_covariance`
+    passes `assume_sorted_unique=True`.
+- `--generate-ld-neighborhood-plot` (`ld_neighborhood.py`, `_cli/cmd_run.py`):
+  - Parallelize `chromosome_separation_samples` across boundaries with
+    `--workers`, use dense `_PositionIndex` lookups in `r2_with_mask`, and
+    switch `BottomKSampler` to geometric-skip sampling once full (same
+    uniform distribution, deterministic for a given seed and worker count).
+- End-to-end A/B measurement of this optimization batch against `4d4dde5` on
+  1000G EUR chr21 (GT-only BCF, `--workers 4 --generate-ld-neighborhood-plot`,
+  16-core local workstation): clean run 31.05 s → 18.06 s (**1.72x**, peak RSS
+  476 → 386 MiB), cached rerun 19.52 s → 10.29 s (**1.90x**); Step 2 12 → 8 s,
+  filter-width search 3 → 2 s, local search 6.46 → 2.81 s (**2.30x**),
+  LD-neighborhood plot 5 → 1–2 s. Breakpoint JSON and BED are byte-identical
+  to `4d4dde5` and reproduce the published Berisa & Pickrell EUR chr21 blocks
+  exactly (24/24 blocks, 0 bp offset, `bp_jaccard=1.0`). On the toy chr2
+  function benchmark, `matrix_to_vector` went from 21.6 ms to 9.4 ms (2.31x)
+  and `find_minima` from 94.7 ms to 85.8 ms, with all exactness checks passing.
 - `--generate-ld-neighborhood-plot`: the r² sampler is vectorized (bottom-k
   sampling with NumPy instead of a per-value Python reservoir loop), each
   boundary reads only the covariance rows inside its window, and r² is
@@ -209,7 +273,8 @@ kernels, parallel covariance and local search, and float arithmetic by default
 - CLI entry points `ldetect-lite`, `ldetect` and `ldl`; HDF5 caches written
   under the old `ldetect2` name still load.
 
-[Unreleased]: https://github.com/adamyhe/LDetect-lite/compare/v0.5.3...HEAD
+[Unreleased]: https://github.com/adamyhe/LDetect-lite/compare/v0.5.4...HEAD
+[0.5.4]: https://github.com/adamyhe/LDetect-lite/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/adamyhe/LDetect-lite/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/adamyhe/LDetect-lite/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/adamyhe/LDetect-lite/compare/v0.5.0...v0.5.1

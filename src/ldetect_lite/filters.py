@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, TypedDict, TypeVar
+from typing import Any, TypedDict, TypeVar, cast
 
 import numpy as np
 import scipy.ndimage as ndimage
@@ -42,7 +42,7 @@ try:
         bit-identical output at every position), unlike the FFT-based
         convolution that was tried and reverted (docs/optimizations.md #11).
         """
-        return _numba_nogil_decorator(fn)  # type: ignore[no-any-return]
+        return cast(_F, _numba_nogil_decorator(fn))
 except ImportError:
     _HAVE_NUMBA = False
 

@@ -919,3 +919,86 @@ def test_local_search_skips_nonpositive_n_zero_candidates(tmp_path: Path) -> Non
         assert bp == 600
         assert metric is not None
         assert float(metric["sum"]) / float(metric["N_zero"]) == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize("wide_chunk", [None, 0, 2])
+def test_first_seen_pair_filter_sorted_input_matches_set_reference(
+    wide_chunk: int | None,
+) -> None:
+    """Sorted-input fast path matches the set reference across overlapping chunks."""
+    rng = np.random.default_rng(19)
+    for _ in range(40):
+        pairs = _FirstSeenPairFilter()
+        reference: set[tuple[int, int]] = set()
+        for chunk_index in range(5):
+            lo = rng.integers(0, 40, 150)
+            hi = lo + rng.integers(0, 40, 150)
+            if chunk_index == wide_chunk:
+                lo = lo + (1 << 33)
+                hi = hi + (1 << 33)
+            unique = np.unique(np.stack([lo, hi], axis=1), axis=0)
+            lo, hi = unique[:, 0], unique[:, 1]
+            if wide_chunk is None:
+                lo, hi = lo.astype(np.int32), hi.astype(np.int32)
+            expected = np.array(
+                [
+                    (a, b) not in reference
+                    for a, b in zip(lo.tolist(), hi.tolist(), strict=True)
+                ],
+                dtype=bool,
+            )
+            np.testing.assert_array_equal(
+                pairs.mask(lo, hi, sorted_input=True), expected
+            )
+            reference.update(zip(lo.tolist(), hi.tolist(), strict=True))
+
+
+def test_local_search_clips_hdf5_reads_to_search_window(tmp_path: Path) -> None:
+    """Segments wholly outside [snp_first, snp_last] must not be read from HDF5."""
+    loci = list(range(100, 1100, 100))
+    r2 = {
+        (a, b): 0.2 / (1 + (b - a) / 100.0)
+        for i, a in enumerate(loci)
+        for b in loci[i + 1 : i + 3]
+    }
+    partitions = [(100, 400), (300, 700), (600, 1000)]
+    store = _make_partitioned_store(tmp_path, loci, partitions, r2)
+    # Breakpoint 1 at 600 with neighbours at 100 and 1000; search window [500, 800]
+    # excludes the first partition [100, 400] completely.
+    breakpoints = [100, 600, 1000]
+    hdf5_parts = tuple(
+        local_search_hdf5_partition("chr1", store, start, end)
+        for start, end in partitions
+    )
+    array_ls = LocalSearch(
+        "chr1",
+        500,
+        800,
+        1,
+        breakpoints,
+        10.0,
+        50.0,
+        store,
+        use_decimal=False,
+        local_search_hdf5_partitions=hdf5_parts,
+    )
+    legacy_ls = LocalSearch(
+        "chr1",
+        500,
+        800,
+        1,
+        breakpoints,
+        10.0,
+        50.0,
+        store,
+        use_decimal=True,
+    )
+
+    array_bp, array_metric = array_ls.search()
+    legacy_bp, legacy_metric = legacy_ls.search()
+
+    assert array_bp == legacy_bp
+    assert array_metric is not None and legacy_metric is not None
+    assert float(array_metric["sum"]) == pytest.approx(float(legacy_metric["sum"]))
+    assert array_ls.precompute_stats.hdf5_segment_partition_reads < len(partitions) * 2
+    assert array_ls.precompute_stats.rows_read > 0

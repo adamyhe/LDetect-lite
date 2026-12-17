@@ -17,14 +17,15 @@ from ldetect_lite._util.binary_search import find_ge_ind, find_le_ind
 from ldetect_lite._util.covariance_array import (
     ChromosomeCovariance,
     LocalSearchPartition,
+    OwnedIndex,
     load_covariance_arrays,  # noqa: F401 - kept for monkeypatch compatibility
     metric_from_arrays,
+    read_owned_index,
 )
 from ldetect_lite._util.logging import log_msg
 from ldetect_lite._util.memory import log_memory_checkpoint, max_rss_mib
 from ldetect_lite.filters import (
-    apply_filter_get_minima_serial,
-    apply_filter_get_minima_threaded,
+    apply_filter_serial,
     apply_filter_threaded,
     get_minima_loc,
 )
@@ -207,43 +208,76 @@ def find_breakpoints(
         f"adaptive_filter_workers={adaptive_filter_workers}, "
         "trackback_filter_workers=1)"
     )
+    # Keep the small minima-index array for every width evaluated during search
+    # so Step 4 doesn't repeat a full O(N*W) convolution at found_width.
+    minima_ind_by_width: dict[int, np.ndarray] = {}
+
+    def _eval_adaptive(arr: np.ndarray, width: int) -> int:
+        res = apply_filter_threaded(
+            arr, width, filter_window, workers=adaptive_filter_workers
+        )
+        ind = res["filtered_minima_ind"]
+        minima_ind_by_width[width] = ind
+        return len(ind)
+
+    def _eval_trackback(arr: np.ndarray, width: int) -> int:
+        res = apply_filter_serial(arr, width, filter_window)
+        ind = res["filtered_minima_ind"]
+        minima_ind_by_width[width] = ind
+        return len(ind)
+
     found_width = custom_binary_search_with_trackback(
         np_array,
-        lambda arr, width: apply_filter_get_minima_threaded(
-            arr,
-            width,
-            filter_window,
-            workers=adaptive_filter_workers,
-        ),
+        _eval_adaptive,
         n_bpoints,
         trackback_delta=trackback_delta,
         trackback_step=trackback_step,
         init_search_location=init_search_location,
         search_workers=search_workers,
-        trackback_f=lambda arr, width: apply_filter_get_minima_serial(
-            arr,
-            width,
-            filter_window,
-        ),
+        trackback_f=_eval_trackback,
     )
     log_msg(f"Found width: {found_width}")
     log_memory_checkpoint("filter_width_search_end")
 
     # 4. Extract minima positions
     log_memory_checkpoint("minima_extraction_start")
-    log_msg("Applying filter and extracting minima")
-    g = apply_filter_threaded(
-        np_array,
-        found_width,
-        filter_window,
-        workers=adaptive_filter_workers,
-    )
-    fourier_loci = get_minima_loc(g, np_array_x)
+    cached_minima_ind = minima_ind_by_width.get(found_width)
+    if cached_minima_ind is not None:
+        log_msg("Extracting minima from cached filter result")
+        fourier_loci = [int(np_array_x[idx]) for idx in cached_minima_ind]
+    else:
+        log_msg("Applying filter and extracting minima")
+        g = apply_filter_threaded(
+            np_array,
+            found_width,
+            filter_window,
+            workers=adaptive_filter_workers,
+        )
+        fourier_loci = get_minima_loc(g, np_array_x)
     log_memory_checkpoint("minima_extraction_end")
 
     metric_cov = None if use_decimal else covariance_cache
     if metric_cov is not None:
         log_msg("Using cached covariance arrays for metrics")
+
+    # Read the small chromosome-wide loci/diagonal index once and reuse it
+    # across all streaming metric passes in this run (avoids re-opening every
+    # HDF5 partition 2-4x).
+    metric_owned_index: OwnedIndex | None = None
+    n_metric_passes = (
+        int(needs_fourier_metric)
+        + int(needs_uniform)
+        + int(needs_fourier_ls)
+        + int(needs_uniform_ls)
+    )
+    if not use_decimal and metric_cov is None and n_metric_passes > 1:
+        metric_owned_index = read_owned_index(
+            chr_name,
+            store,
+            get_final_partitions(store, chr_name, snp_first, snp_last),
+            snp_first,
+            snp_last,
+        )
 
     fourier_metric = None
     if needs_fourier_metric:
@@ -258,6 +292,7 @@ def find_breakpoints(
             use_decimal,
             metric_cov,
             metric_workers,
+            metric_owned_index,
         )
         _log_metric(fourier_metric)
         log_memory_checkpoint("fourier_metric_end")
@@ -279,6 +314,7 @@ def find_breakpoints(
             use_decimal,
             metric_cov,
             metric_workers,
+            metric_owned_index,
         )
         _log_metric(uniform_metric)
         log_memory_checkpoint("uniform_metric_end")
@@ -341,6 +377,7 @@ def find_breakpoints(
             use_decimal,
             metric_cov,
             metric_workers,
+            metric_owned_index,
         )
         log_memory_checkpoint("fourier_ls_metric_end")
     uniform_ls_metric = None
@@ -355,6 +392,7 @@ def find_breakpoints(
             use_decimal,
             metric_cov,
             metric_workers,
+            metric_owned_index,
         )
         log_memory_checkpoint("uniform_ls_metric_end")
 
@@ -455,6 +493,7 @@ def _apply_metric(
     use_decimal: bool = False,
     covariance_arrays: ChromosomeCovariance | None = None,
     metric_workers: int = 1,
+    owned_index: OwnedIndex | None = None,
 ) -> MetricDict:
     if covariance_arrays is not None and not use_decimal:
         return metric_from_arrays(covariance_arrays, loci)
@@ -466,6 +505,7 @@ def _apply_metric(
         snp_last,
         use_decimal=use_decimal,
         workers=metric_workers,
+        owned_index=owned_index,
     )
     return m.calc_metric()
 

@@ -60,6 +60,8 @@ def _h5py() -> Any:
 
 def _position_array(arr: np.ndarray) -> np.ndarray:
     arr = np.asarray(arr)
+    if arr.dtype == np.int32:
+        return arr
     if not np.issubdtype(arr.dtype, np.integer):
         arr = arr.astype(np.int64, copy=False)
     if arr.size == 0:
@@ -255,6 +257,8 @@ def write_covariance_partition_hdf5(
         h5.attrs["sorted_by"] = "lo_hi"
         h5.attrs["deduplicated"] = True
         h5.attrs["compact"] = naive is None and ig is None and iid is None
+        if hi.size:
+            h5.attrs["max_hi"] = int(hi.max())
 
         cov = h5.create_group("covariance")
         idx = h5.create_group("index")
@@ -350,6 +354,7 @@ def write_compact_covariance_partition_hdf5_chunks(
     offset = 0
     prev_lo: int | None = None
     prev_hi: int | None = None
+    max_hi: int | None = None
 
     with h5py.File(path, "w") as h5:
         h5.attrs["format"] = _FORMAT
@@ -417,10 +422,14 @@ def write_compact_covariance_partition_hdf5_chunks(
                     diag_val_parts.append(shrink[diag_mask])
                 prev_lo = int(lo[-1])
                 prev_hi = int(hi[-1])
+                chunk_max_hi = int(hi.max())
+                max_hi = chunk_max_hi if max_hi is None else max(max_hi, chunk_max_hi)
                 offset = stop
 
             if offset != n_rows:
                 raise ValueError("row_chunks yielded fewer rows than row_counts")
+            if max_hi is not None:
+                h5.attrs["max_hi"] = max_hi
 
         diag_pos = (
             np.concatenate(diag_pos_parts).astype(position_dtype, copy=False)
@@ -449,6 +458,7 @@ def write_compact_covariance_partition_hdf5_append(
     compression: str | None = "zstd",
     chunk_rows: int = 1_000_000,
     dataset_chunk_rows: int = HDF5_DATASET_CHUNK_ROWS,
+    assume_sorted_unique: bool = False,
 ) -> int:
     """Write compact canonical rows from a bounded stream in one generation pass."""
     positions = _position_array(positions)
@@ -470,6 +480,7 @@ def write_compact_covariance_partition_hdf5_append(
     offset = 0
     prev_lo: int | None = None
     prev_hi: int | None = None
+    max_hi: int | None = None
 
     with h5py.File(path, "w") as h5:
         h5.attrs["format"] = _FORMAT
@@ -503,15 +514,16 @@ def write_compact_covariance_partition_hdf5_append(
                 raise ValueError("covariance row chunks must have matching shapes")
             if lo.size == 0:
                 continue
-            _validate_canonical_sorted_unique(lo, hi)
-            if prev_lo is not None and prev_hi is not None:
-                sorted_after_prev = (int(lo[0]) > prev_lo) or (
-                    int(lo[0]) == prev_lo and int(hi[0]) > prev_hi
-                )
-                if not sorted_after_prev:
-                    raise ValueError(
-                        "covariance row chunks must be globally sorted by (lo, hi)"
+            if not assume_sorted_unique:
+                _validate_canonical_sorted_unique(lo, hi)
+                if prev_lo is not None and prev_hi is not None:
+                    sorted_after_prev = (int(lo[0]) > prev_lo) or (
+                        int(lo[0]) == prev_lo and int(hi[0]) > prev_hi
                     )
+                    if not sorted_after_prev:
+                        raise ValueError(
+                            "covariance row chunks must be globally sorted by (lo, hi)"
+                        )
 
             stop = offset + lo.size
             lo_ds.resize((stop,))
@@ -538,9 +550,13 @@ def write_compact_covariance_partition_hdf5_append(
                 diag_val_parts.append(shrink[diag_mask])
             prev_lo = int(lo[-1])
             prev_hi = int(hi[-1])
+            chunk_max_hi = int(hi.max())
+            max_hi = chunk_max_hi if max_hi is None else max(max_hi, chunk_max_hi)
             offset = stop
 
         h5.attrs["dataset_chunk_rows"] = int(h5_chunk_rows) if offset else 0
+        if max_hi is not None:
+            h5.attrs["max_hi"] = max_hi
         diag_pos = (
             np.concatenate(diag_pos_parts).astype(position_dtype, copy=False)
             if diag_pos_parts
@@ -604,6 +620,8 @@ class HDF5CovariancePartitionReader:
         self.start = start
         self.end = end
         self._h5: Any | None = None
+        self._lo_values: np.ndarray | None = None
+        self._lo_offsets: np.ndarray | None = None
 
     def __enter__(self) -> HDF5CovariancePartitionReader:
         self.open()
@@ -621,6 +639,8 @@ class HDF5CovariancePartitionReader:
         if self._h5 is not None:
             self._h5.close()
             self._h5 = None
+        self._lo_values = None
+        self._lo_offsets = None
 
     @property
     def h5(self) -> Any:
@@ -630,6 +650,21 @@ class HDF5CovariancePartitionReader:
     @property
     def row_count(self) -> int:
         return int(self.h5["covariance/lo"].shape[0])
+
+    @property
+    def max_hi(self) -> int | None:
+        """Return persisted max ``hi`` position if recorded on this partition."""
+        val = self.h5.attrs.get("max_hi")
+        if val is None:
+            return None
+        return int(val)
+
+    def _lo_index_arrays(self) -> tuple[np.ndarray, np.ndarray]:
+        if self._lo_values is None or self._lo_offsets is None:
+            h5 = self.h5
+            self._lo_values = h5["index/lo_values"][:]
+            self._lo_offsets = h5["index/lo_offsets"][:]
+        return self._lo_values, self._lo_offsets
 
     def read_all(self) -> CovarianceRowChunk:
         """Read all canonical rows from this partition."""
@@ -650,9 +685,18 @@ class HDF5CovariancePartitionReader:
 
     def read_loci(self) -> np.ndarray:
         """Read sorted unique ``lo`` loci."""
-        return _position_array(self.h5["index/lo_values"][:]).astype(
-            np.int64, copy=False
-        )
+        lo_values, _ = self._lo_index_arrays()
+        return _position_array(lo_values).astype(np.int64, copy=False)
+
+    def _row_bounds(self, lo_min: int, lo_max: int) -> tuple[int, int]:
+        if lo_min > lo_max:
+            return 0, 0
+        lo_values, lo_offsets = self._lo_index_arrays()
+        left_value = int(np.searchsorted(lo_values, lo_min, side="left"))
+        right_value = int(np.searchsorted(lo_values, lo_max, side="right"))
+        if left_value >= right_value:
+            return 0, 0
+        return int(lo_offsets[left_value]), int(lo_offsets[right_value])
 
     def iter_rows(
         self,
@@ -661,25 +705,52 @@ class HDF5CovariancePartitionReader:
         chunk_rows: int,
     ) -> Iterator[CovarianceRowChunk]:
         """Yield bounded row chunks whose ``lo`` values are in range."""
-        h5 = self.h5
-        lo_values = h5["index/lo_values"][:]
-        lo_offsets = h5["index/lo_offsets"][:]
-        left_value = int(np.searchsorted(lo_values, lo_min, side="left"))
-        right_value = int(np.searchsorted(lo_values, lo_max, side="right"))
-        if left_value >= right_value:
+        left, right = self._row_bounds(lo_min, lo_max)
+        if left >= right:
             return
-        left = int(lo_offsets[left_value])
-        right = int(lo_offsets[right_value])
+        h5 = self.h5
+        lo_ds = h5["covariance/lo"]
+        hi_ds = h5["covariance/hi"]
+        shrink_ds = h5["covariance/shrink_ld"]
         for chunk_start in range(left, right, chunk_rows):
             chunk_stop = min(chunk_start + chunk_rows, right)
             yield CovarianceRowChunk(
-                lo=_position_array(h5["covariance/lo"][chunk_start:chunk_stop]),
-                hi=_position_array(h5["covariance/hi"][chunk_start:chunk_stop]),
+                lo=_position_array(lo_ds[chunk_start:chunk_stop]),
+                hi=_position_array(hi_ds[chunk_start:chunk_stop]),
                 shrink_ld=np.asarray(
-                    h5["covariance/shrink_ld"][chunk_start:chunk_stop],
+                    shrink_ds[chunk_start:chunk_stop],
                     dtype=np.float64,
                 ),
             )
+
+    def iter_rows_lo_hi(
+        self,
+        lo_min: int,
+        lo_max: int,
+        chunk_rows: int,
+    ) -> Iterator[tuple[int, int, np.ndarray, np.ndarray]]:
+        """Yield ``(row_start, row_stop, lo, hi)`` without reading ``shrink_ld``."""
+        left, right = self._row_bounds(lo_min, lo_max)
+        if left >= right:
+            return
+        h5 = self.h5
+        lo_ds = h5["covariance/lo"]
+        hi_ds = h5["covariance/hi"]
+        for chunk_start in range(left, right, chunk_rows):
+            chunk_stop = min(chunk_start + chunk_rows, right)
+            yield (
+                chunk_start,
+                chunk_stop,
+                _position_array(lo_ds[chunk_start:chunk_stop]),
+                _position_array(hi_ds[chunk_start:chunk_stop]),
+            )
+
+    def read_shrink_ld(self, start: int, stop: int) -> np.ndarray:
+        """Read a slice of ``covariance/shrink_ld``."""
+        return np.asarray(
+            self.h5["covariance/shrink_ld"][start:stop],
+            dtype=np.float64,
+        )
 
     def iter_owned_rows(
         self,
@@ -691,18 +762,21 @@ class HDF5CovariancePartitionReader:
         include_lower_min: bool = True,
     ) -> Iterator[CovarianceRowChunk]:
         """Yield chunks filtered to the metric/vector ownership window."""
-        for chunk in self.iter_rows(lower_min, lower_max, chunk_rows):
-            lower_owned = (
-                chunk.lo >= lower_min if include_lower_min else chunk.lo > lower_min
-            )
-            mask = (
-                (chunk.lo >= snp_first)
-                & (chunk.lo <= snp_last)
-                & (chunk.hi >= snp_first)
-                & (chunk.hi <= snp_last)
-                & lower_owned
-                & (chunk.lo <= lower_max)
-            )
+        eff_lo_min = max(
+            snp_first, lower_min if include_lower_min else lower_min + 1
+        )
+        eff_lo_max = min(snp_last, lower_max)
+        if eff_lo_min > eff_lo_max:
+            return
+        for chunk in self.iter_rows(eff_lo_min, eff_lo_max, chunk_rows):
+            if chunk.lo.size == 0:
+                continue
+            # iter_rows already restricts lo to [eff_lo_min, eff_lo_max];
+            # for canonical rows (lo <= hi), hi >= snp_first holds automatically.
+            if int(chunk.hi.max()) <= snp_last and int(chunk.hi.min()) >= snp_first:
+                yield chunk
+                continue
+            mask = (chunk.hi >= snp_first) & (chunk.hi <= snp_last)
             if np.any(mask):
                 yield CovarianceRowChunk(
                     lo=chunk.lo[mask],

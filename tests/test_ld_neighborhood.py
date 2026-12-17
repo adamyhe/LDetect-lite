@@ -255,3 +255,90 @@ def test_chromosome_separation_samples_matches_brute_force_over_partitions(
         np.testing.assert_allclose(
             sorted(samples[category]), sorted(expected[category]), rtol=1e-12
         )
+
+
+def test_bottom_k_sampler_geometric_skip_is_uniform_and_deterministic() -> None:
+    """Exercises the geometric-skip fast path (threshold < 0.25, chunk >= 1024)."""
+    n, limit = 5000, 40
+    values = np.arange(n, dtype=np.float64)
+
+    def run(seed: int) -> list[float]:
+        sampler = BottomKSampler(limit, np.random.default_rng(seed))
+        # First chunk fills the sample and drops threshold well below 0.25;
+        # second chunk (>= 1024 items) runs through geometric-skip sampling.
+        sampler.extend(values[:1000])
+        sampler.extend(values[1000:])
+        return sampler.sample()
+
+    s1 = run(42)
+    assert s1 == run(42)
+    assert len(s1) == limit
+    assert len(set(s1)) == limit
+
+    # Uniformity check across early (pre-skip) vs late (geometric-skip) bins.
+    rng = np.random.default_rng(99)
+    early_hits = 0
+    trials = 400
+    for _ in range(trials):
+        sampler = BottomKSampler(limit, rng)
+        sampler.extend(values[:1000])
+        sampler.extend(values[1000:])
+        early_hits += sum(1 for v in sampler.sample() if v < 1000)
+    # Expected fraction in [0, 1000) is 1000/5000 = 0.20 (std ~ 0.003).
+    assert abs(early_hits / (trials * limit) - 0.20) < 0.025
+
+
+def test_chromosome_separation_samples_parallel_workers_matches_brute_force(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    import ldetect_lite.ld_neighborhood as ld_mod
+
+    monkeypatch.setattr(ld_mod, "ProcessPoolExecutor", ThreadPoolExecutor)
+    rows = [
+        (250, 250, 1.0),
+        (300, 300, 1.0),
+        (600, 600, 1.0),
+        (250, 300, 0.5),
+        (300, 600, 0.4),
+        (1250, 1250, 1.0),
+        (1300, 1300, 1.0),
+        (1600, 1600, 1.0),
+        (1250, 1300, 0.6),
+        (1300, 1600, 0.3),
+    ]
+    store = make_custom_partitioned_store(tmp_path, {(0, 2000): rows})
+
+    serial = chromosome_separation_samples(
+        boundaries=[500, 1500],
+        store=store,
+        name="chr1",
+        window_bp=300,
+        sample_limit=100,
+        seed=5,
+        workers=1,
+    )
+    parallel_a = chromosome_separation_samples(
+        boundaries=[500, 1500],
+        store=store,
+        name="chr1",
+        window_bp=300,
+        sample_limit=100,
+        seed=5,
+        workers=2,
+    )
+    parallel_b = chromosome_separation_samples(
+        boundaries=[500, 1500],
+        store=store,
+        name="chr1",
+        window_bp=300,
+        sample_limit=100,
+        seed=5,
+        workers=2,
+    )
+
+    assert parallel_a == parallel_b
+    for category in CATEGORY_ORDER:
+        assert sorted(parallel_a[category]) == sorted(serial[category])

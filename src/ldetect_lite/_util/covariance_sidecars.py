@@ -67,6 +67,39 @@ class CovarianceSidecarAccumulator:
     diag_val: np.ndarray | None = None
     invalid: bool = False
     _buffered: list[CovarianceRowChunk] = field(default_factory=list)
+    # Optional streaming configuration: when set before wrap(), chunks are
+    # accumulated on the fly into _stream_sums instead of being buffered in RAM.
+    _stream_end: int | None = None
+    _stream_next_start: int | None = None
+    _stream_snp_last: int | None = None
+    _stream_center_lower_bound: int | None = None
+    _stream_center_lower_inclusive: bool = True
+    _stream_checkpoint: str = "fused_sidecar_vector"
+    _stream_active: bool = False
+    _stream_has_rows: bool = False
+    _stream_end_locus: int = -1
+    _stream_write_cutoff: int = -1
+    _stream_center_left: int = 0
+    _stream_center_right: int = 0
+    _stream_sums: np.ndarray | None = None
+
+    def configure_streaming(
+        self,
+        *,
+        end: int,
+        next_start: int | None,
+        snp_last: int,
+        center_lower_bound: int,
+        center_lower_inclusive: bool,
+        checkpoint: str = "fused_sidecar_vector",
+    ) -> None:
+        """Enable bounded-memory streaming accumulation during ``wrap()``."""
+        self._stream_end = end
+        self._stream_next_start = next_start
+        self._stream_snp_last = snp_last
+        self._stream_center_lower_bound = center_lower_bound
+        self._stream_center_lower_inclusive = center_lower_inclusive
+        self._stream_checkpoint = checkpoint
 
     def set_diagonals(self, diag_pos: np.ndarray, diag_val: np.ndarray) -> None:
         """Set the vectorized diagonal precompute (``shrinkage._diag_values_impl``).
@@ -77,6 +110,50 @@ class CovarianceSidecarAccumulator:
         """
         self.diag_pos = diag_pos
         self.diag_val = diag_val
+        if (
+            self._stream_end is not None
+            and self._stream_snp_last is not None
+            and self._stream_center_lower_bound is not None
+        ):
+            self._init_streaming_state(diag_pos)
+
+    def _init_streaming_state(self, loci: np.ndarray) -> None:
+        assert self._stream_end is not None
+        assert self._stream_snp_last is not None
+        assert self._stream_center_lower_bound is not None
+        self._stream_active = True
+        self._stream_has_rows = False
+        self._stream_sums = np.zeros(loci.size, dtype=np.float64)
+        if loci.size == 0:
+            self._stream_end_locus = self._stream_end
+            self._stream_write_cutoff = self._stream_end
+            self._stream_center_left = 0
+            self._stream_center_right = 0
+            return
+        if self._stream_next_start is not None:
+            end_locus = int((self._stream_end + self._stream_next_start) / 2)
+            write_cutoff = self._stream_next_start
+        else:
+            in_requested_range = loci[loci <= self._stream_snp_last]
+            if in_requested_range.size == 0:
+                self._stream_end_locus = self._stream_end
+                self._stream_write_cutoff = self._stream_end
+                self._stream_center_left = 0
+                self._stream_center_right = 0
+                return
+            end_locus = int(in_requested_range[-1])
+            write_cutoff = end_locus
+        self._stream_end_locus = end_locus
+        self._stream_write_cutoff = write_cutoff
+        center_hi = min(end_locus, self._stream_snp_last)
+        self._stream_center_left = int(
+            np.searchsorted(
+                loci,
+                self._stream_center_lower_bound,
+                side="left" if self._stream_center_lower_inclusive else "right",
+            )
+        )
+        self._stream_center_right = int(np.searchsorted(loci, center_hi, side="right"))
 
     def mark_invalid(self) -> None:
         """Flag that the buffered chunks no longer reflect the full partition."""
@@ -86,7 +163,41 @@ class CovarianceSidecarAccumulator:
         self, chunks: Iterator[CovarianceRowChunk]
     ) -> Iterator[CovarianceRowChunk]:
         for chunk in chunks:
-            self._buffered.append(chunk)
+            if self._stream_active and not self.invalid:
+                if chunk.lo.size:
+                    self._stream_has_rows = True
+                    assert self.diag_pos is not None
+                    assert self.diag_val is not None
+                    assert self._stream_sums is not None
+                    if self._stream_center_left < self._stream_center_right:
+                        unmatched = _accumulate_vector_chunk(
+                            loci=self.diag_pos,
+                            diag_pos=self.diag_pos,
+                            diag_val=self.diag_val,
+                            row_lo=chunk.lo,
+                            row_hi=chunk.hi,
+                            row_shrink=chunk.shrink_ld,
+                            center_left=self._stream_center_left,
+                            center_right=self._stream_center_right,
+                            partition_sums=self._stream_sums,
+                            same_grid=True,
+                        )
+                        if unmatched:
+                            # A row's lo had no diagonal entry, so the real
+                            # locus grid differs from diag_pos; fall back to
+                            # post-hoc recomputation for this partition.
+                            self.mark_invalid()
+                    else:
+                        # Still verify every lo exists in diag_pos so loci matches.
+                        lo_u = unique_loci(chunk.lo)
+                        idx = np.searchsorted(self.diag_pos, lo_u)
+                        if not (
+                            np.all(idx < self.diag_pos.size)
+                            and np.all(self.diag_pos[idx] == lo_u)
+                        ):
+                            self.mark_invalid()
+            else:
+                self._buffered.append(chunk)
             yield chunk
 
     def finalize_vector(
@@ -115,6 +226,27 @@ class CovarianceSidecarAccumulator:
             raise ValueError("set_diagonals() must be called before finalize_vector()")
         diag_pos = self.diag_pos
         diag_val = self.diag_val
+        if self._stream_active:
+            if not self._stream_has_rows or diag_pos.size == 0:
+                loci = np.array([], dtype=np.int64)
+                return _DiagVectorPartitionResult(
+                    loci=loci,
+                    sum_loci=loci,
+                    sum_values=np.array([], dtype=np.float64),
+                    end_locus=end,
+                    write_cutoff=end,
+                    profile={"checkpoint": checkpoint},
+                )
+            assert self._stream_sums is not None
+            nonzero = self._stream_sums > 0.0
+            return _DiagVectorPartitionResult(
+                loci=diag_pos,
+                sum_loci=diag_pos[nonzero],
+                sum_values=self._stream_sums[nonzero],
+                end_locus=self._stream_end_locus,
+                write_cutoff=self._stream_write_cutoff,
+                profile={"checkpoint": checkpoint},
+            )
         if not self._buffered:
             loci = np.array([], dtype=np.int64)
             return _DiagVectorPartitionResult(

@@ -9,7 +9,7 @@ import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import numpy as np
 from numba import njit
@@ -44,12 +44,12 @@ _numba_inline_decorator = njit(cache=True, inline="always")
 
 def _njit_cache(fn: _F) -> _F:
     """JIT-compile a kernel while preserving its type for mypy."""
-    return _numba_cache_decorator(fn)  # type: ignore[no-any-return]
+    return cast(_F, _numba_cache_decorator(fn))
 
 
 def _njit_inline(fn: _F) -> _F:
     """JIT-compile a small helper for inlining into other kernels."""
-    return _numba_inline_decorator(fn)  # type: ignore[no-any-return]
+    return cast(_F, _numba_inline_decorator(fn))
 
 
 @dataclass(frozen=True)
@@ -578,6 +578,10 @@ def _pairwise_ld_compact_chunk_bitpacked_impl(
         gpos1 = gpos_arr[i]
         j_stop = j_stop_by_i[i]
         n1x = hap_sums[i]
+        f1 = n1x / n_total
+        has_prev_gpos = False
+        prev_gpos_j = 0.0
+        prev_ee = 1.0
         for j in range(i, j_stop):
             if i == j:
                 n11 = n1x
@@ -589,17 +593,26 @@ def _pairwise_ld_compact_chunk_bitpacked_impl(
                     )
                 n11 = float(n11_count)
             nx1 = hap_sums[j]
-            _, ds2 = _shrink_ld_values(
-                n11,
-                n1x,
-                nx1,
-                gpos1,
-                gpos_arr[j],
-                n_total,
-                shrink_scale,
-                ne,
-                n_ind,
-            )
+            f11 = n11 / n_total
+            f2 = nx1 / n_total
+            d_naive = f11 - f1 * f2
+            gpos_j = gpos_arr[j]
+            df = gpos_j - gpos1
+            if df >= 0.0 and math.fabs(shrink_scale * d_naive) < cutoff:
+                continue
+            if df == 0.0:
+                ee = 1.0
+            elif has_prev_gpos and gpos_j == prev_gpos_j:
+                ee = prev_ee
+            else:
+                exponent = -4.0 * ne * df / (2.0 * n_ind)
+                if exponent > 700.0:
+                    continue
+                ee = math.exp(exponent)
+                prev_gpos_j = gpos_j
+                prev_ee = ee
+                has_prev_gpos = True
+            ds2 = shrink_scale * d_naive * ee
 
             if math.fabs(ds2) < cutoff:
                 continue
@@ -1103,6 +1116,7 @@ def calc_covariance(
                 row_chunks=row_chunks,
                 chunk_rows=compact_chunk_rows,
                 compression=compression,
+                assume_sorted_unique=True,
             )
             if profile is not None:
                 write_total = time.perf_counter() - write_start

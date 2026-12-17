@@ -5,12 +5,14 @@ from __future__ import annotations
 import csv
 import gzip
 import time
+from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypedDict
+from typing import Any, TypedDict, TypeVar, cast
 
 import numpy as np
+from numba import njit
 
 from ldetect_lite._util.covariance_array import (
     ChromosomeCovariance,
@@ -26,6 +28,218 @@ from ldetect_lite.io.covariance_hdf5 import (
 from ldetect_lite.io.partitions import CovarianceStore
 
 MATRIX_TO_VECTOR_CHUNK_ROWS = 1_000_000
+_F = TypeVar("_F", bound=Callable[..., Any])
+_numba_cache_decorator = njit(cache=True)
+
+
+def _njit_cache(fn: _F) -> _F:
+    """JIT-compile a vector accumulation kernel while preserving its mypy type."""
+    return cast(_F, _numba_cache_decorator(fn))
+
+
+@_njit_cache
+def _bsearch_from(arr: np.ndarray, start: int, target: np.int64) -> int:
+    lo = start
+    hi = arr.shape[0]
+    while lo < hi:
+        mid = (lo + hi) >> 1
+        if arr[mid] < target:
+            lo = mid + 1
+        else:
+            hi = mid
+    if lo < arr.shape[0] and arr[lo] == target:
+        return lo
+    return -1
+
+
+@_njit_cache
+def _accumulate_vector_chunk_same_grid_impl(
+    loci: np.ndarray,
+    diag_val: np.ndarray,
+    row_lo: np.ndarray,
+    row_hi: np.ndarray,
+    row_shrink: np.ndarray,
+    center_left: int,
+    center_right: int,
+    partition_sums: np.ndarray,
+) -> tuple[int, int]:
+    """Fast path when ``diag_pos`` and ``loci`` are identical sorted arrays.
+
+    Returns ``(rows_accumulated, unmatched_lo_rows)``.
+    """
+    n = row_lo.shape[0]
+    m = loci.shape[0]
+    accumulated = 0
+    unmatched_lo = 0
+    prev_lo = np.int64(-1)
+    has_prev = False
+    lo_idx = -1
+    d_lo = 0.0
+    lo_cursor = 0
+    hi_cursor = 0
+
+    for k in range(n):
+        lo = np.int64(row_lo[k])
+        if (not has_prev) or lo != prev_lo:
+            prev_lo = lo
+            has_prev = True
+            # Two-pointer advance when row_lo is sorted; fall back to full
+            # binary search if an unsorted caller appears.
+            if lo_cursor < m and loci[lo_cursor] <= lo:
+                while lo_cursor < m and loci[lo_cursor] < lo:
+                    lo_cursor += 1
+                if lo_cursor < m and loci[lo_cursor] == lo:
+                    lo_idx = lo_cursor
+                else:
+                    lo_idx = -1
+            else:
+                lo_idx = _bsearch_from(loci, 0, lo)
+                if lo_idx >= 0:
+                    lo_cursor = lo_idx
+            if lo_idx < 0:
+                unmatched_lo += 1
+                d_lo = 0.0
+            else:
+                d_lo = diag_val[lo_idx]
+            hi_cursor = lo_idx if lo_idx >= 0 else 0
+
+        if lo_idx < 0 or d_lo <= 0.0:
+            continue
+
+        hi = np.int64(row_hi[k])
+        if hi == lo:
+            hi_idx = lo_idx
+        elif hi_cursor < m and loci[hi_cursor] <= hi:
+            if loci[hi_cursor] == hi:
+                hi_idx = hi_cursor
+            else:
+                hi_idx = _bsearch_from(loci, hi_cursor + 1, hi)
+                if hi_idx >= 0:
+                    hi_cursor = hi_idx
+        else:
+            hi_idx = _bsearch_from(loci, 0, hi)
+            if hi_idx >= 0:
+                hi_cursor = hi_idx
+
+        if hi_idx < 0:
+            continue
+        d_hi = diag_val[hi_idx]
+        if d_hi <= 0.0:
+            continue
+        if (((hi_idx - lo_idx) & 1) != 0) and lo_idx == 0:
+            continue
+        center_idx = (lo_idx + hi_idx) >> 1
+        if center_idx < center_left or center_idx >= center_right:
+            continue
+        s = row_shrink[k]
+        partition_sums[center_idx] += (s * s) / (d_lo * d_hi)
+        accumulated += 1
+
+    return accumulated, unmatched_lo
+
+
+@_njit_cache
+def _accumulate_vector_chunk_general_impl(
+    loci: np.ndarray,
+    diag_pos: np.ndarray,
+    diag_val: np.ndarray,
+    row_lo: np.ndarray,
+    row_hi: np.ndarray,
+    row_shrink: np.ndarray,
+    center_left: int,
+    center_right: int,
+    partition_sums: np.ndarray,
+) -> tuple[int, int]:
+    """General path when ``diag_pos`` and ``loci`` may differ."""
+    n = row_lo.shape[0]
+    m_loci = loci.shape[0]
+    m_diag = diag_pos.shape[0]
+    accumulated = 0
+    unmatched_lo = 0
+    prev_lo = np.int64(-1)
+    has_prev = False
+    d_lo_idx = -1
+    d_lo = 0.0
+    lo_idx = -1
+    diag_cursor = 0
+    loci_cursor = 0
+
+    for k in range(n):
+        lo = np.int64(row_lo[k])
+        if (not has_prev) or lo != prev_lo:
+            prev_lo = lo
+            has_prev = True
+            if diag_cursor < m_diag and diag_pos[diag_cursor] <= lo:
+                while diag_cursor < m_diag and diag_pos[diag_cursor] < lo:
+                    diag_cursor += 1
+                d_lo_idx = (
+                    diag_cursor
+                    if diag_cursor < m_diag and diag_pos[diag_cursor] == lo
+                    else -1
+                )
+            else:
+                d_lo_idx = _bsearch_from(diag_pos, 0, lo)
+                if d_lo_idx >= 0:
+                    diag_cursor = d_lo_idx
+            d_lo = diag_val[d_lo_idx] if d_lo_idx >= 0 else 0.0
+
+            if loci_cursor < m_loci and loci[loci_cursor] <= lo:
+                while loci_cursor < m_loci and loci[loci_cursor] < lo:
+                    loci_cursor += 1
+                lo_idx = (
+                    loci_cursor
+                    if loci_cursor < m_loci and loci[loci_cursor] == lo
+                    else -1
+                )
+            else:
+                lo_idx = _bsearch_from(loci, 0, lo)
+                if lo_idx >= 0:
+                    loci_cursor = lo_idx
+            if lo_idx < 0:
+                unmatched_lo += 1
+
+        if d_lo_idx < 0 or d_lo <= 0.0 or lo_idx < 0:
+            continue
+
+        hi = np.int64(row_hi[k])
+        d_hi_idx = (
+            d_lo_idx
+            if hi == lo
+            else _bsearch_from(diag_pos, d_lo_idx if hi > lo else 0, hi)
+        )
+        if d_hi_idx < 0:
+            continue
+        d_hi = diag_val[d_hi_idx]
+        if d_hi <= 0.0:
+            continue
+        hi_idx = (
+            lo_idx
+            if hi == lo
+            else _bsearch_from(loci, lo_idx if hi > lo else 0, hi)
+        )
+        if hi_idx < 0:
+            continue
+        if (((hi_idx - lo_idx) & 1) != 0) and lo_idx == 0:
+            continue
+        center_idx = (lo_idx + hi_idx) >> 1
+        if center_idx < center_left or center_idx >= center_right:
+            continue
+        s = row_shrink[k]
+        partition_sums[center_idx] += (s * s) / (d_lo * d_hi)
+        accumulated += 1
+
+    return accumulated, unmatched_lo
+
+
+@_njit_cache
+def _scatter_add_vector_impl(
+    partition_sums: np.ndarray,
+    center_idx: np.ndarray,
+    weights: np.ndarray,
+) -> None:
+    n = center_idx.shape[0]
+    for k in range(n):
+        partition_sums[center_idx[k]] += weights[k]
 
 
 class _DiagVectorProfile(TypedDict, total=False):
@@ -66,6 +280,8 @@ class _DiagVectorPartitionResult:
 
 def _position_array(arr: np.ndarray) -> np.ndarray:
     arr = np.asarray(arr)
+    if arr.dtype == np.int32:
+        return arr
     if not np.issubdtype(arr.dtype, np.integer):
         arr = arr.astype(np.int64, copy=False)
     if arr.size == 0:
@@ -670,73 +886,57 @@ def _accumulate_vector_chunk(
     center_right: int,
     partition_sums: np.ndarray,
     profile: _DiagVectorProfile | None = None,
-) -> None:
-    """Normalize one row chunk and add center-locus sums into ``partition_sums``."""
-    if row_lo.size == 0:
-        return
+    same_grid: bool | None = None,
+) -> int:
+    """Normalize one row chunk and add center-locus sums into ``partition_sums``.
 
-    normalize_start = time.perf_counter()
-    diag_lo_idx = np.searchsorted(diag_pos, row_lo)
-    diag_hi_idx = np.searchsorted(diag_pos, row_hi)
-    has_diag = (diag_lo_idx < diag_pos.size) & (diag_hi_idx < diag_pos.size)
-    safe_lo_idx = np.minimum(diag_lo_idx, diag_pos.size - 1)
-    safe_hi_idx = np.minimum(diag_hi_idx, diag_pos.size - 1)
-    has_diag &= (diag_pos[safe_lo_idx] == row_lo) & (diag_pos[safe_hi_idx] == row_hi)
-    if not np.any(has_diag):
-        if profile is not None:
-            profile["normalize_seconds"] += time.perf_counter() - normalize_start
-        return
+    Returns the count of rows whose ``lo`` did not appear in ``loci`` (used by
+    the streaming Step 2 sidecar to verify its pre-computed locus grid).
+    """
+    if row_lo.size == 0 or diag_pos.size == 0 or loci.size == 0:
+        return 0
 
-    row_lo = row_lo[has_diag]
-    row_hi = row_hi[has_diag]
-    row_shrink = row_shrink[has_diag]
-    diag_lo = diag_val[diag_lo_idx[has_diag]]
-    diag_hi = diag_val[diag_hi_idx[has_diag]]
+    t0 = time.perf_counter()
+    loci_i64 = loci.astype(np.int64, copy=False)
+    diag_pos_i64 = diag_pos.astype(np.int64, copy=False)
+    diag_val_f64 = np.asarray(diag_val, dtype=np.float64)
+    shrink_f64 = np.asarray(row_shrink, dtype=np.float64)
 
-    positive = (diag_lo > 0.0) & (diag_hi > 0.0)
-    if not np.any(positive):
-        if profile is not None:
-            profile["normalize_seconds"] += time.perf_counter() - normalize_start
-        return
-
-    row_lo = row_lo[positive]
-    row_hi = row_hi[positive]
-    row_shrink = row_shrink[positive]
-    diag_lo = diag_lo[positive]
-    diag_hi = diag_hi[positive]
-    if profile is not None:
-        profile["normalize_seconds"] += time.perf_counter() - normalize_start
-
-    center_start = time.perf_counter()
-    lo_idx = np.searchsorted(loci, row_lo)
-    hi_idx = np.searchsorted(loci, row_hi)
-    idx_delta = hi_idx - lo_idx
-    legacy_reachable = (idx_delta % 2 == 0) | (lo_idx > 0)
-    if not np.any(legacy_reachable):
-        if profile is not None:
-            profile["center_seconds"] += time.perf_counter() - center_start
-        return
-
-    lo_idx = lo_idx[legacy_reachable]
-    hi_idx = hi_idx[legacy_reachable]
-    row_shrink = row_shrink[legacy_reachable]
-    diag_lo = diag_lo[legacy_reachable]
-    diag_hi = diag_hi[legacy_reachable]
-    center_idx = (lo_idx + hi_idx) // 2
-    in_center = (center_idx >= center_left) & (center_idx < center_right)
-    if not np.any(in_center):
-        if profile is not None:
-            profile["center_seconds"] += time.perf_counter() - center_start
-        return
-
-    center_idx = center_idx[in_center]
-    r2 = row_shrink[in_center] * row_shrink[in_center] / (
-        diag_lo[in_center] * diag_hi[in_center]
+    is_same_grid = (
+        same_grid
+        if same_grid is not None
+        else (
+            loci_i64.shape == diag_pos_i64.shape
+            and bool(np.array_equal(loci_i64, diag_pos_i64))
+        )
     )
-    _add_grouped_sums(partition_sums, center_idx, r2)
+    if is_same_grid:
+        accumulated, unmatched_lo = _accumulate_vector_chunk_same_grid_impl(
+            loci_i64,
+            diag_val_f64,
+            row_lo,
+            row_hi,
+            shrink_f64,
+            center_left,
+            center_right,
+            partition_sums,
+        )
+    else:
+        accumulated, unmatched_lo = _accumulate_vector_chunk_general_impl(
+            loci_i64,
+            diag_pos_i64,
+            diag_val_f64,
+            row_lo,
+            row_hi,
+            shrink_f64,
+            center_left,
+            center_right,
+            partition_sums,
+        )
     if profile is not None:
-        profile["rows_accumulated"] += int(center_idx.size)
-        profile["center_seconds"] += time.perf_counter() - center_start
+        profile["rows_accumulated"] += int(accumulated)
+        profile["center_seconds"] += time.perf_counter() - t0
+    return int(unmatched_lo)
 
 
 def _add_grouped_sums(
@@ -744,21 +944,14 @@ def _add_grouped_sums(
     center_idx: np.ndarray,
     weights: np.ndarray,
 ) -> None:
-    """Accumulate sparse center-index weights without a dense per-chunk bincount."""
+    """Accumulate sparse center-index weights directly without sorting."""
     if center_idx.size == 0:
         return
-    order = np.argsort(center_idx, kind="stable")
-    sorted_idx = center_idx[order]
-    sorted_weights = weights[order]
-    starts = np.concatenate(
-        (
-            np.array([0], dtype=np.int64),
-            np.flatnonzero(sorted_idx[1:] != sorted_idx[:-1]) + 1,
-        )
+    _scatter_add_vector_impl(
+        partition_sums,
+        np.asarray(center_idx, dtype=np.int64),
+        np.asarray(weights, dtype=np.float64),
     )
-    grouped_idx = sorted_idx[starts]
-    grouped_weights = np.add.reduceat(sorted_weights, starts)
-    partition_sums[grouped_idx] += grouped_weights
 
 
 def _finish_diag_vector_partition(

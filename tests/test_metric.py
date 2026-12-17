@@ -449,3 +449,43 @@ def test_crossing_first_metric_is_bitwise_identical_to_previous_order(
     ]
     assert new == old  # exact float equality, not approx
     assert any(result["N_nonzero"] > 0 for result in new)
+
+
+def test_metric_skips_breakpoint_free_partitions_and_handles_missing_max_hi(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import h5py
+
+    import ldetect_lite._util.covariance_array as ca
+
+    loci = list(range(100, 1000, 100))
+    r2 = {(a, b): 0.25 for i, a in enumerate(loci) for b in loci[i + 1 : i + 3]}
+    partitions = [(100, 300), (400, 600), (700, 900)]
+    store = _make_store(tmp_path, loci, r2, partitions=partitions, compact=True)
+    breakpoints = [500]  # only partition (400, 600) can cross
+
+    visited: list[int] = []
+    orig = ca._metric_partition_result
+
+    def spy(**kwargs):
+        visited.append(kwargs["p_index"])
+        return orig(**kwargs)
+
+    monkeypatch.setattr(ca, "_metric_partition_result", spy)
+    idx = ca.read_owned_index("chr1", store, partitions, 100, 900)
+    res_with_max_hi = ca.metric_from_files(
+        "chr1", store, partitions, 100, 900, breakpoints, owned_index=idx
+    )
+    assert visited == [1]
+
+    # Strip max_hi attribute to simulate a pre-existing legacy HDF5 cache.
+    for start, end in partitions:
+        with h5py.File(store.partition_path("chr1", start, end), "r+") as h5:
+            del h5.attrs["max_hi"]
+    visited.clear()
+    res_without_max_hi = ca.metric_from_files(
+        "chr1", store, partitions, 100, 900, breakpoints
+    )
+    assert res_without_max_hi == res_with_max_hi
+    assert res_with_max_hi["N_nonzero"] > 0

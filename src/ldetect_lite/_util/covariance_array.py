@@ -33,6 +33,25 @@ class CovariancePartition:
 
 
 @dataclass(frozen=True)
+class OwnedIndex:
+    """Index-only view of a chromosome's covariance partitions.
+
+    ``loci`` are the owned partitions' ``lo`` index values in range;
+    ``diag_pos``/``diag_val`` are the unique owned diagonal entries (first
+    occurrence winning); ``partition_max_hi`` records each partition's
+    persisted ``max_hi`` attribute when available (``None`` for legacy caches).
+    """
+
+    loci: np.ndarray
+    diag_pos: np.ndarray
+    diag_val: np.ndarray
+    partition_max_hi: tuple[int | None, ...] = ()
+    loci_index_seconds: float = 0.0
+    diag_read_seconds: float = 0.0
+    index_read_seconds: float = 0.0
+
+
+@dataclass(frozen=True)
 class LocalSearchPartition:
     """Canonical covariance rows and diagonals for array local search.
 
@@ -84,6 +103,8 @@ CovarianceArrays = ChromosomeCovariance
 
 def _position_array(arr: np.ndarray) -> np.ndarray:
     arr = np.asarray(arr)
+    if arr.dtype == np.int32:
+        return arr
     if not np.issubdtype(arr.dtype, np.integer):
         arr = arr.astype(np.int64, copy=False)
     if arr.size == 0:
@@ -304,40 +325,21 @@ def load_metric_covariance(
     )
 
 
-def metric_from_files(
+def read_owned_index(
     name: str,
     store: CovarianceStore,
     partitions: list[tuple[int, int]],
     snp_first: int,
     snp_last: int,
-    breakpoints: list[int],
-    workers: int = 1,
-) -> MetricDict:
-    """Compute the LD block metric without materializing chromosome-wide pairs.
-
-    The calculation streams covariance partitions twice: first to collect loci
-    and diagonal values, then to normalize eligible pairs and accumulate only
-    pairs that cross a requested breakpoint.  This keeps peak memory bounded by
-    the largest partition plus temporary masks instead of a full-chromosome
-    normalized pair array.
-    """
-    bp = np.asarray(breakpoints, dtype=np.int64)
-    if bp.size == 0:
-        return {"sum": 0.0, "N_nonzero": 0, "N_zero": 0.0}
-
+) -> OwnedIndex:
+    """Read each partition's owned loci, diagonal index, and ``max_hi`` attr."""
     loci_chunks: list[np.ndarray] = []
     diag_pos_chunks: list[np.ndarray] = []
     diag_val_chunks: list[np.ndarray] = []
+    partition_max_hi: list[int | None] = []
     index_read_seconds = 0.0
     loci_index_seconds = 0.0
     diag_read_seconds = 0.0
-    row_read_seconds = 0.0
-    normalize_seconds = 0.0
-    crossing_seconds = 0.0
-    rows_read = 0
-    pair_rows = 0
-    normalized_rows = 0
-    crossing_rows = 0
 
     for p_index, (start, end) in enumerate(partitions):
         path = store.partition_path(name, start, end)
@@ -346,6 +348,7 @@ def metric_from_files(
         )
         with open_covariance_reader(path, start, end) as reader:
             index_start = time.perf_counter()
+            partition_max_hi.append(reader.max_hi)
             loci = reader.read_loci()
             lower_owned = (
                 loci >= lower_min if include_lower_min else loci > lower_min
@@ -374,33 +377,138 @@ def metric_from_files(
             diag_read_seconds += time.perf_counter() - diag_start
             index_read_seconds += time.perf_counter() - index_start
 
-    if not loci_chunks:
-        return {"sum": 0.0, "N_nonzero": 0, "N_zero": 0.0}
-
-    loci = np.unique(np.concatenate(loci_chunks))
-    n_zero = _metric_n_zero(loci, bp)
+    empty_i = np.array([], dtype=np.int64)
+    empty_f = np.array([], dtype=np.float64)
+    loci_all = np.unique(np.concatenate(loci_chunks)) if loci_chunks else empty_i
     if not diag_pos_chunks:
-        return {"sum": 0.0, "N_nonzero": 0, "N_zero": n_zero}
-
+        return OwnedIndex(
+            loci=loci_all,
+            diag_pos=empty_i,
+            diag_val=empty_f,
+            partition_max_hi=tuple(partition_max_hi),
+            loci_index_seconds=loci_index_seconds,
+            diag_read_seconds=diag_read_seconds,
+            index_read_seconds=index_read_seconds,
+        )
     diag_pos = np.concatenate(diag_pos_chunks)
     diag_val = np.concatenate(diag_val_chunks)
     order = np.argsort(diag_pos, kind="stable")
     diag_pos = diag_pos[order]
     diag_val = diag_val[order]
     unique_diag_pos, unique_idx = np.unique(diag_pos, return_index=True)
-    unique_diag_val = diag_val[unique_idx]
+    return OwnedIndex(
+        loci=loci_all,
+        diag_pos=unique_diag_pos,
+        diag_val=diag_val[unique_idx],
+        partition_max_hi=tuple(partition_max_hi),
+        loci_index_seconds=loci_index_seconds,
+        diag_read_seconds=diag_read_seconds,
+        index_read_seconds=index_read_seconds,
+    )
+
+
+def _partition_can_cross(
+    partitions: list[tuple[int, int]],
+    p_index: int,
+    snp_first: int,
+    snp_last: int,
+    breakpoints: np.ndarray,
+    max_hi: int | None,
+) -> bool:
+    """Return whether partition *p_index* can contain any block-crossing row."""
+    lower_min, lower_max, include_lower_min = _owned_bounds(
+        partitions, p_index, snp_first, snp_last
+    )
+    eff_lo_min = max(snp_first, lower_min if include_lower_min else lower_min + 1)
+    eff_lo_max = min(snp_last, lower_max)
+    if eff_lo_min > eff_lo_max:
+        return False
+    eff_hi_max = snp_last if max_hi is None else min(snp_last, max_hi)
+    if eff_lo_min >= eff_hi_max:
+        return False
+    bp_left = int(np.searchsorted(breakpoints, eff_lo_min, side="left"))
+    bp_right = int(np.searchsorted(breakpoints, eff_hi_max, side="left"))
+    return bp_left < bp_right
+
+
+def metric_from_files(
+    name: str,
+    store: CovarianceStore,
+    partitions: list[tuple[int, int]],
+    snp_first: int,
+    snp_last: int,
+    breakpoints: list[int],
+    workers: int = 1,
+    owned_index: OwnedIndex | None = None,
+) -> MetricDict:
+    """Compute the LD block metric without materializing chromosome-wide pairs.
+
+    The calculation reads each partition's small index (or reuses a caller-
+    supplied :class:`OwnedIndex`), skips partitions that cannot contain any
+    breakpoint-crossing pair, and streams only the remaining partitions with
+    lazy ``shrink_ld`` reads.
+    """
+    bp = np.asarray(breakpoints, dtype=np.int64)
+    if bp.size == 0:
+        return {"sum": 0.0, "N_nonzero": 0, "N_zero": 0.0}
+
+    row_read_seconds = 0.0
+    normalize_seconds = 0.0
+    crossing_seconds = 0.0
+    rows_read = 0
+    pair_rows = 0
+    normalized_rows = 0
+    crossing_rows = 0
+
+    index = (
+        owned_index
+        if owned_index is not None
+        else read_owned_index(name, store, partitions, snp_first, snp_last)
+    )
+    index_read_seconds = index.index_read_seconds
+    loci_index_seconds = index.loci_index_seconds
+    diag_read_seconds = index.diag_read_seconds
+    if index.loci.size == 0:
+        return {"sum": 0.0, "N_nonzero": 0, "N_zero": 0.0}
+
+    n_zero = _metric_n_zero(index.loci, bp)
+    if index.diag_pos.size == 0:
+        return {"sum": 0.0, "N_nonzero": 0, "N_zero": n_zero}
+
+    unique_diag_pos = index.diag_pos
+    unique_diag_val = index.diag_val
+    max_hi_by_part = (
+        index.partition_max_hi
+        if len(index.partition_max_hi) == len(partitions)
+        else (None,) * len(partitions)
+    )
+    active_partitions = [
+        (p_index, start, end)
+        for p_index, (start, end) in enumerate(partitions)
+        if _partition_can_cross(
+            partitions,
+            p_index,
+            snp_first,
+            snp_last,
+            bp,
+            max_hi_by_part[p_index],
+        )
+    ]
 
     total_sum = 0.0
     n_nonzero = 0
     worker_wait_seconds = 0.0
     worker_merge_seconds = 0.0
     metric_workers = max(1, int(workers))
-    if metric_workers > 1 and len(partitions) > 1:
+    if not active_partitions:
+        results: list[_MetricPartitionResult] = []
+    elif metric_workers > 1 and len(active_partitions) > 1:
         worker_start = time.perf_counter()
         results = _metric_partition_results_parallel(
             name=name,
             store=store,
             partitions=partitions,
+            active_partitions=active_partitions,
             snp_first=snp_first,
             snp_last=snp_last,
             breakpoints=bp,
@@ -424,7 +532,7 @@ def metric_from_files(
                 unique_diag_pos=unique_diag_pos,
                 unique_diag_val=unique_diag_val,
             )
-            for p_index, (start, end) in enumerate(partitions)
+            for p_index, start, end in active_partitions
         ]
 
     for result in results:
@@ -442,7 +550,8 @@ def metric_from_files(
 
     log_debug(
         "metric_from_files profile "
-        f"partitions={len(partitions)} rows_read={rows_read} pair_rows={pair_rows} "
+        f"partitions={len(partitions)} active_partitions={len(active_partitions)} "
+        f"rows_read={rows_read} pair_rows={pair_rows} "
         f"normalized_rows={normalized_rows} crossing_rows={crossing_rows} "
         f"metric_workers={metric_workers} "
         f"index_read_seconds={index_read_seconds:.6f} "
@@ -462,6 +571,7 @@ def _metric_partition_results_parallel(
     name: str,
     store: CovarianceStore,
     partitions: list[tuple[int, int]],
+    active_partitions: list[tuple[int, int, int]] | None = None,
     snp_first: int,
     snp_last: int,
     breakpoints: np.ndarray,
@@ -469,6 +579,11 @@ def _metric_partition_results_parallel(
     unique_diag_val: np.ndarray,
     workers: int,
 ) -> list[_MetricPartitionResult]:
+    selected = (
+        active_partitions
+        if active_partitions is not None
+        else [(p_index, start, end) for p_index, (start, end) in enumerate(partitions)]
+    )
     task_args = [
         (
             name,
@@ -480,7 +595,7 @@ def _metric_partition_results_parallel(
             snp_first,
             snp_last,
         )
-        for p_index, (start, end) in enumerate(partitions)
+        for p_index, start, end in selected
     ]
     results: list[_MetricPartitionResult | None] = [None] * len(task_args)
     next_submit = 0
@@ -587,47 +702,96 @@ def _metric_partition_result(
 
     path = store.partition_path(name, start, end)
     with open_covariance_reader(path, start, end) as reader:
-        chunk_iter = reader.iter_owned_rows(
-            lower_min,
-            lower_max,
-            snp_first,
-            snp_last,
+        eff_lo_min = max(
+            snp_first, lower_min if include_lower_min else lower_min + 1
+        )
+        eff_lo_max = min(snp_last, lower_max)
+        max_hi = reader.max_hi
+        eff_hi_max = snp_last if max_hi is None else min(snp_last, max_hi)
+        bp_left_part = int(np.searchsorted(breakpoints, eff_lo_min, side="left"))
+        bp_right_part = int(np.searchsorted(breakpoints, eff_hi_max, side="left"))
+        if eff_lo_min > eff_lo_max or bp_left_part >= bp_right_part:
+            return _MetricPartitionResult(
+                p_index=p_index,
+                total_sum=0.0,
+                n_nonzero=0,
+                rows_read=0,
+                pair_rows=0,
+                normalized_rows=0,
+                crossing_rows=0,
+                row_read_seconds=0.0,
+                normalize_seconds=0.0,
+                crossing_seconds=0.0,
+            )
+        # No row with lo > largest crossable breakpoint can cross any breakpoint.
+        eff_lo_max = min(eff_lo_max, int(breakpoints[bp_right_part - 1]))
+        part_bp = breakpoints[bp_left_part:bp_right_part]
+
+        chunk_iter = reader.iter_rows_lo_hi(
+            eff_lo_min,
+            eff_lo_max,
             _DEFAULT_CHUNK_ROWS,
-            include_lower_min=include_lower_min,
         )
         while True:
             read_start = time.perf_counter()
             try:
-                chunk = next(chunk_iter)
+                row_start, row_stop, lo, hi = next(chunk_iter)
             except StopIteration:
                 break
             row_read_seconds += time.perf_counter() - read_start
-            rows_read += int(chunk.lo.size)
+            if lo.size == 0:
+                continue
+            rows_read += int(lo.size)
 
-            # Select block-crossing pairs first (a lookup into the handful of
-            # breakpoints), then look up diagonals only for those rows. The
-            # surviving rows, their order and the r2 values are the same as
-            # filtering by diagonal first, so the sum is bitwise unchanged.
+            # Filter to owned hi bounds and block-crossing rows before reading
+            # shrink_ld (82% of HDF5 payload) or looking up diagonals. The
+            # surviving rows, their order and chunk grouping match the full-read
+            # path, so the sum is bitwise unchanged.
             crossing_start = time.perf_counter()
-            pair_mask = chunk.lo < chunk.hi
-            pair_rows += int(np.count_nonzero(pair_mask))
-            candidate = pair_mask & (
-                np.searchsorted(breakpoints, chunk.lo, side="left")
-                != np.searchsorted(breakpoints, chunk.hi, side="left")
-            )
+            hi_min = int(hi.min())
+            hi_max = int(hi.max())
+            bp_l = int(np.searchsorted(part_bp, int(lo[0]), side="left"))
+            bp_r = int(np.searchsorted(part_bp, min(hi_max, snp_last), side="left"))
+            if bp_l >= bp_r:
+                crossing_seconds += time.perf_counter() - crossing_start
+                continue
+            if bp_r == bp_l + 1:
+                b = int(part_bp[bp_l])
+                candidate = (lo <= b) & (hi > b)
+            else:
+                local_bp = part_bp[bp_l:bp_r]
+                candidate = (lo < hi) & (
+                    np.searchsorted(local_bp, lo, side="left")
+                    != np.searchsorted(local_bp, hi, side="left")
+                )
+            if hi_max > snp_last:
+                candidate &= hi <= snp_last
+            if hi_min < snp_first:
+                candidate &= hi >= snp_first
             crossing_seconds += time.perf_counter() - crossing_start
             if not np.any(candidate):
                 continue
 
+            # Read only the sub-slice of shrink_ld spanning the crossing rows so
+            # HDF5 decompresses only the sub-chunks that actually contribute.
+            first_hit = int(np.argmax(candidate))
+            last_hit = int(candidate.size - 1 - np.argmax(candidate[::-1]))
+            sub_mask = candidate[first_hit : last_hit + 1]
+            read_start = time.perf_counter()
+            sub_shrink = reader.read_shrink_ld(
+                row_start + first_hit, row_start + last_hit + 1
+            )
+            row_read_seconds += time.perf_counter() - read_start
+
             normalize_start = time.perf_counter()
             chunk_sum, chunk_count = _metric_crossing_sum(
-                chunk.lo[candidate],
-                chunk.hi[candidate],
-                chunk.shrink_ld[candidate],
+                lo[first_hit : last_hit + 1][sub_mask],
+                hi[first_hit : last_hit + 1][sub_mask],
+                sub_shrink[sub_mask],
                 unique_diag_pos,
                 unique_diag_val,
             )
-            normalized_rows += int(np.count_nonzero(candidate))
+            normalized_rows += int(np.count_nonzero(sub_mask))
             normalize_seconds += time.perf_counter() - normalize_start
             if chunk_count == 0:
                 continue
