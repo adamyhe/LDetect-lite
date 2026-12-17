@@ -102,6 +102,42 @@ on all 22 autosomes, with CPU-seconds as the main metric.
 
 ## Planned
 
+### Next base-pipeline optimizations
+
+Remaining bottlenecks after the v0.5.4 batch (EUR chr21 `--workers 4` at
+~18.1 s clean / ~10.3 s cached):
+
+- **Plateau-safe $O(N)$ Hann convolution (`filters.py`).** Replace $O(N \cdot W)$
+  direct convolution (~2 s on EUR chr21, scaling quadratically with SNP density)
+  with either FFT convolution + exact $O(N)$ constant-plateau masking (fixing
+  the `1e-16` ripple on flat regions that caused `docs/optimizations.md` §11's
+  revert) or a block-reanchored sliding Hann recurrence. Validate exact minima
+  counts across all 66 chromosome × population replications.
+- **Partition-centric single-sweep Step 4 local search (`local_search.py`).**
+  HDF5 reading/decompression now dominates local search (~2.7 s), and adjacent
+  breakpoint windows re-read overlapping partitions 2–3×. Sweep each partition
+  once and accumulate into all overlapping windows' `(sum_vert, sum_horiz)`
+  arrays (or pin contiguous breakpoint ranges per worker with shared readers);
+  bit-exact.
+- **Owned-only Step 2 partition writes (`shrinkage.py`, `io/covariance_hdf5.py`).**
+  Adjacent partitions currently overlap by ~50%, duplicating BCF decoding,
+  bitpacked LD computation, and HDF5 zstd writes only to deduplicate in Step 4.
+  Writing only each partition's owned `lo` range `[start, next_start)` (with
+  `hi` extending up to the genetic-distance cutoff) would cut Step 2 compute
+  and cache size nearly in half; requires a versioned HDF5 layout flag with
+  fallback for legacy self-contained caches.
+- **Shared worker pool across Steps 2, 4, and 5 (`_cli/cmd_run.py`).** Reuse
+  one `ProcessPoolExecutor` instead of spawning separate pools (and
+  re-importing `numpy`/`numba`/`h5py`/`cyvcf2`) per stage (~1–2 s fixed savings
+  per chromosome).
+- **Step 2 kernel & HDF5 I/O tuning (`shrinkage.py`, `io/covariance_hdf5.py`).**
+  Hoist `f2` and 4-way register-block `j` in
+  `_pairwise_ld_compact_chunk_bitpacked_impl`, tune zstd compression level or
+  overlap HDF5 chunk writes with compute, and evaluate an opt-in `float32`
+  covariance storage mode for non-bit-exact high-throughput runs.
+
+### Ecosystem & parity
+
 - **Python 3.15 support.** Add `Programming Language :: Python :: 3.15` and
   `"3.15"` to `.github/workflows/tests.yml` once `h5py` and `cyvcf2` publish
   `cp315` wheels on PyPI (currently blocked on `h5py==3.16.0` and
