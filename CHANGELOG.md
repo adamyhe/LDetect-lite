@@ -7,7 +7,7 @@ details and measurements for each optimization are in
 
 ## [Unreleased]
 
-## [0.5.4] - 2026-12-16
+## [0.6.0] - 2026-12-16
 
 ### Performance
 - HDF5 covariance v2 CSR format & I/O (`io/covariance_hdf5.py`,
@@ -290,8 +290,8 @@ kernels, parallel covariance and local search, and float arithmetic by default
 - CLI entry points `ldetect-lite`, `ldetect` and `ldl`; HDF5 caches written
   under the old `ldetect2` name still load.
 
-[Unreleased]: https://github.com/adamyhe/LDetect-lite/compare/v0.5.4...HEAD
-[0.5.4]: https://github.com/adamyhe/LDetect-lite/compare/v0.5.3...v0.5.4
+[Unreleased]: https://github.com/adamyhe/LDetect-lite/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/adamyhe/LDetect-lite/compare/v0.5.3...v0.6.0
 [0.5.3]: https://github.com/adamyhe/LDetect-lite/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/adamyhe/LDetect-lite/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/adamyhe/LDetect-lite/compare/v0.5.0...v0.5.1
