@@ -350,12 +350,14 @@ def _calc_partition(
         sidecar = CovarianceSidecarAccumulator()
         if snp_last is not None:
             sidecar.configure_streaming(
+                start=vector_plan.start,
                 end=vector_plan.end,
                 next_start=vector_plan.next_start,
                 snp_last=snp_last,
                 center_lower_bound=vector_plan.center_lower_bound,
                 center_lower_inclusive=vector_plan.center_lower_inclusive,
                 owned_only=owned_lo_bounds is not None,
+                owner_spans=vector_plan.owner_spans,
                 checkpoint=vector_plan.checkpoint,
             )
     calc_covariance(
@@ -476,6 +478,7 @@ def _collect_vector_fragments(
                 plan.center_lower_bound,
                 plan.center_lower_inclusive,
                 plan.checkpoint,
+                plan.owner_spans,
             )
             for plan in (plans_by_bounds[bounds] for bounds in missing)
         ]

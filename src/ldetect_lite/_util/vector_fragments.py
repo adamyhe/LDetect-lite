@@ -36,7 +36,7 @@ from ldetect_lite._util.vector_array import (
     _DiagVectorPartitionResult,
 )
 
-FRAGMENT_FORMAT_VERSION = 1
+FRAGMENT_FORMAT_VERSION = 2
 _NO_NEXT_START = -1
 
 
@@ -48,19 +48,20 @@ def fragment_path(partition_path: Path) -> Path:
 def _plan_key(
     plan: _DiagVectorPartitionPlan, snp_first: int, snp_last: int
 ) -> np.ndarray:
-    return np.array(
-        [
-            FRAGMENT_FORMAT_VERSION,
-            plan.start,
-            plan.end,
-            _NO_NEXT_START if plan.next_start is None else plan.next_start,
-            plan.center_lower_bound,
-            int(plan.center_lower_inclusive),
-            snp_first,
-            snp_last,
-        ],
-        dtype=np.int64,
-    )
+    key = [
+        FRAGMENT_FORMAT_VERSION,
+        plan.start,
+        plan.end,
+        _NO_NEXT_START if plan.next_start is None else plan.next_start,
+        plan.center_lower_bound,
+        int(plan.center_lower_inclusive),
+        snp_first,
+        snp_last,
+        len(plan.owner_spans),
+    ]
+    for span_start, span_end, clb, cli, span_end_locus in plan.owner_spans:
+        key.extend((span_start, span_end, clb, int(cli), span_end_locus))
+    return np.array(key, dtype=np.int64)
 
 
 def _source_key(partition_path: Path) -> np.ndarray:

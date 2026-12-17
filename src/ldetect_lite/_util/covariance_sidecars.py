@@ -36,7 +36,9 @@ import numpy as np
 
 from ldetect_lite._util.sorted_unique import unique_loci
 from ldetect_lite._util.vector_array import (
+    OwnerSpan,
     _accumulate_vector_chunk,
+    _build_owned_center_bounds,
     _DiagVectorPartitionResult,
 )
 from ldetect_lite.io.covariance_hdf5 import CovarianceRowChunk
@@ -69,12 +71,14 @@ class CovarianceSidecarAccumulator:
     _buffered: list[CovarianceRowChunk] = field(default_factory=list)
     # Optional streaming configuration: when set before wrap(), chunks are
     # accumulated on the fly into _stream_sums instead of being buffered in RAM.
+    _stream_start: int | None = None
     _stream_end: int | None = None
     _stream_next_start: int | None = None
     _stream_snp_last: int | None = None
     _stream_center_lower_bound: int | None = None
     _stream_center_lower_inclusive: bool = True
     _stream_owned_only: bool = False
+    _stream_owner_spans: tuple[OwnerSpan, ...] = ()
     _stream_checkpoint: str = "fused_sidecar_vector"
     _stream_active: bool = False
     _stream_has_rows: bool = False
@@ -82,6 +86,9 @@ class CovarianceSidecarAccumulator:
     _stream_write_cutoff: int = -1
     _stream_center_left: int = 0
     _stream_center_right: int = 0
+    _stream_center_min_lo: np.ndarray | None = None
+    _stream_center_max_hi: np.ndarray | None = None
+    _stream_center_first_lo: np.ndarray | None = None
     _stream_sums: np.ndarray | None = None
 
     def configure_streaming(
@@ -93,15 +100,19 @@ class CovarianceSidecarAccumulator:
         center_lower_bound: int,
         center_lower_inclusive: bool,
         owned_only: bool = False,
+        start: int | None = None,
+        owner_spans: tuple[OwnerSpan, ...] = (),
         checkpoint: str = "fused_sidecar_vector",
     ) -> None:
         """Enable bounded-memory streaming accumulation during ``wrap()``."""
+        self._stream_start = start
         self._stream_end = end
         self._stream_next_start = next_start
         self._stream_snp_last = snp_last
         self._stream_center_lower_bound = center_lower_bound
         self._stream_center_lower_inclusive = center_lower_inclusive
         self._stream_owned_only = owned_only
+        self._stream_owner_spans = owner_spans
         self._stream_checkpoint = checkpoint
 
     def set_diagonals(self, diag_pos: np.ndarray, diag_val: np.ndarray) -> None:
@@ -148,11 +159,30 @@ class CovarianceSidecarAccumulator:
             write_cutoff = end_locus
         self._stream_end_locus = end_locus
         self._stream_write_cutoff = write_cutoff
+        self._stream_center_min_lo = None
+        self._stream_center_max_hi = None
+        self._stream_center_first_lo = None
         if self._stream_owned_only:
             self._stream_center_left = 0
             self._stream_center_right = int(
                 np.searchsorted(loci, self._stream_snp_last, side="right")
             )
+            if self._stream_owner_spans:
+                part_start = (
+                    self._stream_start
+                    if self._stream_start is not None
+                    else int(loci[0])
+                )
+                (
+                    self._stream_center_min_lo,
+                    self._stream_center_max_hi,
+                    self._stream_center_first_lo,
+                ) = _build_owned_center_bounds(
+                    loci,
+                    self._stream_owner_spans,
+                    self._stream_snp_last,
+                    part_start,
+                )
         else:
             center_hi = min(end_locus, self._stream_snp_last)
             self._stream_center_left = int(
@@ -197,6 +227,9 @@ class CovarianceSidecarAccumulator:
                                 if self._stream_owned_only
                                 else True
                             ),
+                            center_min_lo=self._stream_center_min_lo,
+                            center_max_hi=self._stream_center_max_hi,
+                            center_first_lo=self._stream_center_first_lo,
                         )
                         if unmatched:
                             # A row's lo had no diagonal entry, so the real

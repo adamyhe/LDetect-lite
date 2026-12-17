@@ -15,6 +15,7 @@ from ldetect_lite.filters import (
     _convolve1d_reflect,
     _convolve1d_reflect_threaded,
     _filter_window,
+    _is_oaconvolve_safe,
     _pad_reflect,
     apply_filter,
     apply_filter_get_minima,
@@ -408,3 +409,62 @@ def test_oaconvolve_plateau_safe_matches_direct_on_flat_regions(mode):
             got_e["filtered_minima_ind"],
             sig.argrelextrema(ref_e, np.less)[0],
         )
+
+
+def test_is_oaconvolve_safe_checks_finiteness_and_dynamic_range():
+    rng = np.random.default_rng(42)
+    normal_ld = 1.0 + rng.exponential(scale=10.0, size=5000)
+    assert _is_oaconvolve_safe(normal_ld) is True
+    assert _is_oaconvolve_safe(normal_ld * 1e12) is True
+    assert _is_oaconvolve_safe(np.zeros(1000, dtype=np.float64)) is True
+    assert _is_oaconvolve_safe(rng.uniform(0.0, 1.0, size=5000)) is True
+
+    with_inf = normal_ld.copy()
+    with_inf[123] = np.inf
+    assert _is_oaconvolve_safe(with_inf) is False
+
+    with_neg_inf = normal_ld.copy()
+    with_neg_inf[123] = -np.inf
+    assert _is_oaconvolve_safe(with_neg_inf) is False
+
+    with_nan = normal_ld.copy()
+    with_nan[123] = np.nan
+    assert _is_oaconvolve_safe(with_nan) is False
+
+    with_spike = normal_ld.copy()
+    with_spike[2500] = 1e30
+    assert _is_oaconvolve_safe(with_spike) is False
+
+    with_huge = np.full(1000, 1e200, dtype=np.float64)
+    assert _is_oaconvolve_safe(with_huge) is False
+
+
+@pytest.mark.parametrize("mode", ["symmetric", "scipy-periodic"])
+@pytest.mark.parametrize("workers", [1, 2])
+def test_apply_filter_falls_back_to_direct_on_nonfinite_and_extreme_spikes(
+    mode, workers
+):
+    """Non-monotonic genetic maps can emit inf or 1e30..1e300 spikes in the
+    LD vector; apply_filter must match direct convolution without FFT NaN
+    poisoning or spectral leakage."""
+    x = np.arange(4000, dtype=np.float64)
+    base = 10.0 + 5.0 * np.sin(2.0 * np.pi * x / 400.0)
+    width = 128
+    window = _filter_window(width, mode)
+    kernel = window / window.sum()
+
+    for spike_val in (np.inf, 1e31, 1e220):
+        arr = base.copy()
+        arr[2000:2005] = spike_val
+        ref = _convolve1d_reflect(arr, kernel)
+        ref_minima = sig.argrelextrema(ref, np.less)[0]
+
+        got = apply_filter(arr, width=width, window_mode=mode, filter_workers=workers)
+        np.testing.assert_array_equal(got["filtered_minima_ind"], ref_minima)
+        np.testing.assert_array_equal(got["filtered"], ref)
+        # Direct convolution confines inf/spike effects strictly to +-width
+        # (Hann endpoint tap 0.0 * inf yields NaN only at those exact edges).
+        outside = np.ones_like(arr, dtype=bool)
+        outside[2000 - width : 2005 + width] = False
+        assert np.all(np.isfinite(got["filtered"][outside]))
+

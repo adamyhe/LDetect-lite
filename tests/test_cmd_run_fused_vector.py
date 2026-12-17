@@ -372,3 +372,130 @@ def test_saved_fragments_reproduce_post_hoc_vector_on_reruns(tmp_path: Path) -> 
     vector, counts = collect({})
     assert vector == reference
     assert counts == {"fresh": 0, "saved": 1, "recomputed": 1}
+
+
+@requires_htslib_tools
+def test_owned_only_centromere_gap_matches_non_owned_only_vector(
+    tmp_path: Path,
+) -> None:
+    """Owned-only fused and post-hoc vectors must match non-owned-only across
+    a zero-recombination centromere gap where end_locus lies inside the gap."""
+    import numpy as np
+
+    from ldetect_lite._util.covariance_array import _owned_bounds
+
+    # p-arm SNPs (100..250), wide centromere gap, q-arm SNPs (2000..2250),
+    # flat 0-cM genetic map so cross-centromere pairs have full un-decayed LD.
+    positions = [100, 150, 200, 250, 2000, 2050, 2100, 2150, 2200, 2250]
+    genotypes = _GENOTYPES + [_GENOTYPES[0], _GENOTYPES[3]]
+    parts = [(100, 2200), (200, 2200), (2050, 2250)]
+
+    header = [
+        "##fileformat=VCFv4.2",
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">',
+        "##contig=<ID=1>",
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t"
+        + "\t".join(_SAMPLES),
+    ]
+    lines = list(header)
+    for pos, row in zip(positions, genotypes):
+        lines.append(f"1\t{pos}\trs{pos}\tA\tG\t.\t.\t.\tGT\t" + "\t".join(row))
+    raw_vcf = tmp_path / "centromere.vcf"
+    raw_vcf.write_text("\n".join(lines) + "\n")
+    subprocess.run(["bgzip", "-f", str(raw_vcf)], check=True)
+    vcf_path = tmp_path / "centromere.vcf.gz"
+    subprocess.run(["tabix", "-f", "-p", "vcf", str(vcf_path)], check=True)
+
+    gmap_path = tmp_path / "centromere.map.gz"
+    with gzip.open(gmap_path, "wt") as f:
+        for pos in positions:
+            f.write(f"1 {pos} 0.000\n")
+    inds_path = tmp_path / "inds.txt"
+    _write_individuals(inds_path)
+
+    snp_first, snp_last = positions[0], positions[-1]
+    plans = _plan_diag_vector_partitions(parts, snp_first, snp_last)
+    plans_by_bounds = {(p.start, p.end): p for p in plans}
+
+    # 1. Reference: non-owned-only (4d4dde5 behavior)
+    ref_root = tmp_path / "ref_store"
+    (ref_root / "1").mkdir(parents=True)
+    ref_store = CovarianceStore(root=ref_root)
+    ref_store.partitions_path("1").write_text(
+        "\n".join(f"{s} {e}" for s, e in parts) + "\n"
+    )
+    for start, end in parts:
+        _calc_partition(
+            start,
+            end,
+            "1",
+            str(vcf_path),
+            gmap_path,
+            inds_path,
+            ref_store.partition_path("1", start, end),
+            11418.0,
+            1e-7,
+            True,
+            "zstd",
+            "bitpacked",
+            None,
+            None,
+        )
+    ref_vec_path = tmp_path / "ref.vector.txt.gz"
+    MatrixAnalysis(name="1", store=ref_store).calc_diag_lean(
+        ref_vec_path, backend="array"
+    )
+
+    # 2. Owned-only: both fused sidecar and post-hoc Step 3 HDF5 read
+    own_root = tmp_path / "own_store"
+    (own_root / "1").mkdir(parents=True)
+    own_store = CovarianceStore(root=own_root)
+    own_store.partitions_path("1").write_text(
+        "\n".join(f"{s} {e}" for s, e in parts) + "\n"
+    )
+    fused_frags = {}
+    for idx, (start, end) in enumerate(parts):
+        owned_bounds = _owned_bounds(parts, idx, snp_first, snp_last)
+        frag = _calc_partition(
+            start,
+            end,
+            "1",
+            str(vcf_path),
+            gmap_path,
+            inds_path,
+            own_store.partition_path("1", start, end),
+            11418.0,
+            1e-7,
+            True,
+            "zstd",
+            "bitpacked",
+            plans_by_bounds[(start, end)],
+            snp_last,
+            owned_bounds,
+        )
+        assert frag is not None
+        fused_frags[(start, end)] = frag
+
+    fused_text = _merge_vector(
+        fused_frags, parts, snp_first, snp_last, tmp_path / "fused.vector.txt.gz"
+    )
+    posthoc_path = tmp_path / "posthoc.vector.txt.gz"
+    MatrixAnalysis(name="1", store=own_store).calc_diag_lean(
+        posthoc_path, backend="array"
+    )
+    with gzip.open(posthoc_path, "rt") as f:
+        posthoc_text = f.read()
+    assert fused_text == posthoc_text
+
+    def _parse(text: str) -> tuple[np.ndarray, np.ndarray]:
+        rows = [line.split("\t") for line in text.strip().splitlines()]
+        return (
+            np.array([int(r[0]) for r in rows], dtype=np.int64),
+            np.array([float(r[1]) for r in rows], dtype=np.float64),
+        )
+
+    with gzip.open(ref_vec_path, "rt") as f:
+        ref_pos, ref_val = _parse(f.read())
+    own_pos, own_val = _parse(fused_text)
+    np.testing.assert_array_equal(own_pos, ref_pos)
+    np.testing.assert_allclose(own_val, ref_val, atol=1e-13, rtol=1e-13)
