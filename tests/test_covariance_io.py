@@ -132,7 +132,6 @@ def test_hdf5_writer_trusted_canonical_path_matches_generic_path(
 
     with h5py.File(generic, "r") as generic_h5, h5py.File(trusted, "r") as trusted_h5:
         for dataset in (
-            "covariance/lo",
             "covariance/hi",
             "covariance/shrink_ld",
             "index/diag_pos",
@@ -780,3 +779,48 @@ def test_zstd_output_smaller_than_lzf_for_same_data(tmp_path: Path) -> None:
     )
 
     assert zstd_path.stat().st_size < lzf_path.stat().st_size
+
+
+def test_lz4_compression_and_csr_lo_slice_round_trip(tmp_path: Path) -> None:
+    """v2 CSR partitions omit covariance/lo and reconstruct arbitrary slices."""
+    import h5py
+
+    positions = np.array([100, 200, 300, 400], dtype=np.int32)
+    lo = np.array([100, 100, 100, 200, 200, 300], dtype=np.int32)
+    hi = np.array([100, 200, 300, 200, 400, 300], dtype=np.int32)
+    shrink = np.array([1.0, 0.4, 0.2, 1.0, 0.3, 1.0], dtype=np.float64)
+    path = tmp_path / "lz4_owned.h5"
+
+    n_rows = write_compact_covariance_partition_hdf5_append(
+        path,
+        positions=positions,
+        row_chunks=iter([CovarianceRowChunk(lo=lo, hi=hi, shrink_ld=shrink)]),
+        compression="lz4",
+        assume_sorted_unique=True,
+        diag_pos_override=positions,
+        diag_val_override=np.array([1.0, 1.0, 1.0, 0.9], dtype=np.float64),
+        owned_only=True,
+    )
+    assert n_rows == lo.size
+
+    with h5py.File(path, "r") as h5:
+        assert "covariance/lo" not in h5
+        assert bool(h5.attrs["owned_only"]) is True
+
+    with open_covariance_reader(path, 100, 400) as reader:
+        assert reader.owned_only is True
+        all_rows = reader.read_all()
+        np.testing.assert_array_equal(all_rows.lo, lo)
+        np.testing.assert_array_equal(all_rows.hi, hi)
+        np.testing.assert_allclose(all_rows.shrink_ld, shrink)
+        diag_pos, diag_val = reader.read_diagonal()
+        np.testing.assert_array_equal(diag_pos, positions)
+        np.testing.assert_allclose(diag_val, [1.0, 1.0, 1.0, 0.9])
+
+        # Exercise chunk boundaries splitting inside and across CSR lo runs.
+        chunks = list(reader.iter_rows(100, 400, chunk_rows=2))
+        np.testing.assert_array_equal(np.concatenate([c.lo for c in chunks]), lo)
+        np.testing.assert_array_equal(np.concatenate([c.hi for c in chunks]), hi)
+        lo_hi = list(reader.iter_rows_lo_hi(200, 300, chunk_rows=2))
+        np.testing.assert_array_equal(np.concatenate([x[2] for x in lo_hi]), lo[3:])
+        np.testing.assert_array_equal(np.concatenate([x[3] for x in lo_hi]), hi[3:])

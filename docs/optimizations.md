@@ -582,36 +582,44 @@ Peak RSS per process rose by about 50 MB (`--workers 4`: 355 MB to 412 MB; seria
 
 ---
 
-## 24. Base pipeline optimization batch (v0.5.4)
+## 24. Base pipeline optimization batch (HDF5 v2 CSR, owned-only Step 2, plateau-safe O(N log W) Hann filter, single-sweep local search, shared worker pool)
 
-**Affected code:** `io/covariance_hdf5.py`, `_util/covariance_array.py`, `metric.py`, `local_search.py`, `find_minima.py`, `pipeline.py`, `_util/vector_array.py`, `_util/covariance_sidecars.py`, `shrinkage.py`, `ld_neighborhood.py`, `_cli/cmd_run.py`
+**Affected code:** `io/covariance_hdf5.py`, `_util/covariance_array.py`, `metric.py`, `local_search.py`, `filters.py`, `find_minima.py`, `pipeline.py`, `_util/vector_array.py`, `_util/covariance_sidecars.py`, `shrinkage.py`, `ld_neighborhood.py`, `_cli/cmd_run.py`, `_cli/cmd_covariance.py`
 
-A targeted pass across the remaining Step 2–5 bottlenecks on `main`:
+A comprehensive optimization pass across Steps 2–5 on `main`:
 
-- **HDF5 reader & cross-cutting I/O:** `_position_array` returns immediately on already-`int32` arrays instead of scanning `min()`/`max()` on every chunk; `HDF5CovariancePartitionReader` caches `lo_values`/`lo_offsets` per open handle and pre-clamps `iter_owned_rows` for a zero-copy fast path when all `hi` endpoints are in range.
-- **Step 4 local search:** Segment reads are clipped to `[snp_first, snp_last]` (skipping segments wholly outside the search interval, eliminating ~50% of HDF5 row reads across overlapping breakpoint windows). Chunk normalization, dense position-table lookup (caching `lo` per run), and vertical/horizontal accumulation are fused into Numba kernels (`_accumulate_chunk_dense_tables_impl` / `_accumulate_chunk_bsearch_impl`), replacing per-chunk `np.argsort` and intermediate NumPy array copies. `_FirstSeenPairFilter` adds a `sorted_input=True` Numba two-pointer scan and linear sorted merge instead of binary search + re-sorting on every chunk.
-- **Step 4 streaming metric:** Writers persist `max_hi` as an HDF5 partition attribute so `metric_from_files` skips breakpoint-free partitions entirely (falling back safely on legacy caches without `max_hi`). Partition `lo` reads are clipped to the last crossable breakpoint, single-breakpoint chunks use a direct comparison fast path instead of `searchsorted`, `covariance/shrink_ld` (82% of HDF5 payload) is lazily read only for the sub-slice covering crossing rows, and `find_breakpoints` reuses a single chromosome `OwnedIndex` across all streaming metric passes.
-- **Step 4 filter-width search:** One width-to-minima-count cache is shared across exponential search, binary search, and trackback, and `find_breakpoints` caches `filtered_minima_ind` for evaluated widths to skip the redundant final convolution at `found_width`. *(Tiled/register-blocked rewrites of `_convolve1d_reflect` were benchmarked and ruled out: the existing kernel already saturates single-core AVX2 FMA throughput at ~0.26 s for N=233k, W=9k.)*
-- **Step 2/3 fused sidecar & bitpacked kernel:** `_accumulate_vector_chunk` uses a fused Numba kernel (two-pointer `lo`, same-grid `diag_pos == loci` fast path, direct left-to-right accumulation replacing `np.argsort`). `CovarianceSidecarAccumulator.configure_streaming()` streams chunks during Step 2 instead of buffering full partitions in RAM, falling back cleanly if any `lo` lacks a diagonal entry. `_pairwise_ld_compact_chunk_bitpacked_impl` adds bit-exact `math.exp()` skips (cutoff pre-check on `d_naive`, `df == 0`, repeated `gpos_j`), and trusted single-pass writes pass `assume_sorted_unique=True`.
-- **Step 5 LD-neighborhood plot:** `chromosome_separation_samples` parallelizes across boundaries using `--workers`, `r2_with_mask` uses dense `_PositionIndex` lookups, and `BottomKSampler` uses geometric-skip sampling once full (same uniform distribution, deterministic for a given seed and worker count).
+- **HDF5 v2 CSR layout & cross-cutting I/O:** Bumped the HDF5 covariance schema to `version=2` (`ldetect run` automatically regenerates older v1 caches). Dropped the redundant `covariance/lo` dataset and reconstruct arbitrary `lo` slices on the fly from CSR `index/lo_values` (stored in `position_dtype`) + `index/lo_offsets` (~17× faster than reading and decompressing `covariance/lo` from disk). Lowered default `zstd` level from 3 to 1 and added `--covariance-compression lz4`. `_position_array` returns immediately on already-`int32` arrays, and `HDF5CovariancePartitionReader` caches `lo_values`/`lo_offsets` per handle and pre-clamps `iter_owned_rows` for a zero-copy fast path.
+- **Owned-only Step 2 partition writes & kernel tuning:** In `ldetect run` (`compact` + `array`), each partition computes and stores only its owned `lo` pairs (`[start_0, start_1]` for partition 0; `(start_p, start_{p+1}]` for `p > 0`) while keeping full `[start, end]` diagonals via `_diag_values_impl` and streaming all owned pairs directly into `CovarianceSidecarAccumulator` / Step 3. This cuts Step 2 pair computation nearly in half, shrinks the EUR chr21 HDF5 cache by 34.4% (2.00 GB → 1.31 GB), and eliminates cross-partition duplicate pairs. `_pairwise_ld_compact_chunk_bitpacked_impl` hoists `f_arr = hap_sums / n_total` and adds bit-exact `math.exp()` skips (cutoff pre-check on `d_naive`, `df == 0`, repeated `gpos_j`), and trusted single-pass writes pass `assume_sorted_unique=True`.
+- **Plateau-safe $O(N \log W)$ Hann convolution:** For `width >= 64`, `apply_filter_serial` / `apply_filter_threaded` use `scipy.signal.oaconvolve` paired with an $O(N)$ `@_njit_nogil` `_snap_constant_windows` pass over the reversed kernel's active nonzero support (`conv_kernel != 0.0`). This fixes the FFT flat-plateau ripple that caused §11's revert while cutting EUR chr21 filter-width search from ~1.83 s to ~0.21 s (~9×) with identical `found_width` and minima indices in both `symmetric` and `scipy-periodic` modes. One width-to-minima-count cache is shared across exponential search, binary search, and trackback, and `find_breakpoints` caches `filtered_minima_ind` to skip the final redundant convolution at `found_width`.
+- **Step 4 partition-centric single-sweep local search:** Segment reads are clipped to `[snp_first, snp_last]`, chunk normalization/lookup/accumulation is fused into Numba kernels (`_accumulate_chunk_dense_tables_impl` / `_accumulate_chunk_bsearch_impl`), and `_FirstSeenPairFilter` is skipped entirely on `owned_only` or single-partition segments (using an $O(n + m)$ Numba two-pointer scan + linear merge when dedup is needed). `run_hdf5_local_search_batch` runs contiguous breakpoint runs per worker in a single ascending partition sweep, opening and decompressing each HDF5 partition at most once per worker while lazily allocating/releasing per-segment dense lookup tables to bound RSS.
+- **Step 4 streaming metric:** Writers persist `max_hi` as an HDF5 partition attribute so `metric_from_files` skips breakpoint-free partitions entirely. Partition `lo` reads are clipped to the last crossable breakpoint, single-breakpoint chunks use a direct comparison fast path, `covariance/shrink_ld` is lazily read only for the sub-slice covering crossing rows, and `find_breakpoints` reuses one chromosome `OwnedIndex` across metric passes.
+- **Shared worker pool across Steps 2–5:** `ldetect run` creates a single `ProcessPoolExecutor` and passes it through Step 2 covariance, Step 3 fragment recomputation, Step 4 streaming metrics and local search, and Step 5 LD-neighborhood sampling instead of spawning up to 5 separate worker pools per chromosome.
+- **Step 3 & Step 5:** Fused Numba `_accumulate_vector_chunk` (two-pointer `lo`, same-grid fast path) and streaming `CovarianceSidecarAccumulator.configure_streaming()`; multi-worker boundary sampling in `chromosome_separation_samples`, dense `_PositionIndex` lookups in `r2_with_mask`, and geometric-skip sampling in `BottomKSampler` once full.
 
-**Exactness:** On 1000G EUR chr21, the breakpoint JSON and BED are byte-identical to `4d4dde5` and reproduce the published Berisa & Pickrell EUR chr21 blocks exactly (24/24 blocks, 0 bp offset, `bp_jaccard=1.0`). The 233,282-SNP vector matches positions identically (`max_abs_diff = 1.21e-13`, `max_rel_diff = 2.47e-15`, from sequential left-to-right vs. pairwise `reduceat` summation). All toy chr2 exactness checks pass (`max_abs_diff = 2.78e-17` covariance, `5.68e-14` vector, exact breakpoints and BED).
+**Exactness:** On 1000G EUR chr21, the breakpoint JSON and BED are **byte-identical** to `4d4dde5` (for both `zstd` and `lz4`, fused and `--no-fused-vector`) and reproduce the published Berisa & Pickrell EUR chr21 blocks exactly (24/24 blocks, 0 bp offset, `bp_jaccard=1.0`). With per-center owner bounds (`_build_owned_center_bounds`, `FRAGMENT_FORMAT_VERSION = 2`), owned-only Step 2 vectors match non-owned vectors with no cross-partition spillover (including across centromeres such as EUR chr6). All toy chr2 exactness checks pass (`max_abs_diff = 2.78e-17` covariance, `5.68e-14` vector, exact breakpoints and BED). On extreme non-monotonic legacy maps (opted in via `--allow-nonmonotonic-map`), `_is_oaconvolve_safe` falls back to exact direct convolution whenever dynamic range or non-finite values would risk FFT spectral leakage, and `LocalSearch._search_array` guards catastrophic cancellation on extreme sums.
 
 **Measured impact** (16-core local workstation, A/B against `4d4dde5` on the same GT-only BCF, EUR chr21 `--workers 4 --generate-ld-neighborhood-plot`):
 
-| Metric / Phase | Before (`4d4dde5`) | After (v0.5.4) | Speedup |
-|---|---:|---:|---:|
-| Clean run wall time | 31.05 s | 18.06 s | 1.72x |
-| Clean run peak RSS (parent) | 476 MiB | 386 MiB | -19% |
-| Cached rerun wall time | 19.52 s | 10.29 s | 1.90x |
-| Step 2 (cov + fused vector) | 12 s | 8 s | 1.50x |
-| Filter-width search | 3 s | 2 s | 1.50x |
-| Fourier + final metric (2 passes) | 2–3 s | ~1 s | ~2.5x |
-| Local search (`fourier_ls`, 23 bps) | 6.46 s (clean) / 6.12 s (cached) | 2.81 s / 2.65 s | 2.30x |
-| LD-neighborhood plot | 5 s | 1–2 s | ~2.5–5x |
+| Metric / Phase | Before (`4d4dde5`) | After (`zstd`, default) | After (`lz4`) | Speedup vs `4d4dde5` |
+|---|---:|---:|---:|---:|
+| Clean run wall time | 31.05 s | **13.20 s** | **11.81 s** | **2.35x** / **2.63x** |
+| Cached rerun wall time | 19.52 s | **6.37 s** | **4.45 s** | **3.06x** / **4.39x** |
+| HDF5 cache size on disk | 2.00 GB | **1.31 GB** (-34.4%) | **1.38 GB** (-31.0%) | — |
+| Filter-width search | ~3 s | **~0.21 s** | **~0.21 s** | **~9–14x** |
+| Local search (`fourier_ls`, 23 bps) | 6.46 s | **1.37 s** | **~1.1 s** | **4.72x+** |
 
-On the toy chr2 function benchmark (`benchmark_functions.py`, median of 5 repeats): `matrix_to_vector` 21.6 ms -> 9.4 ms (2.31x), `find_minima` 94.7 ms -> 85.8 ms (1.10x).
+On the toy chr2 function benchmark (`benchmark_functions.py`, median of 5 repeats): `matrix_to_vector` 21.6 ms -> 10.6 ms (2.04x), `find_minima` 94.7 ms -> 57.1 ms (1.66x).
 
-**CLI:** no change.
+**Genome-wide cluster replication** (BioHPC SLURM compute nodes, default `zstd` level 1; full per-chromosome tables and Step A A/B details in `notes/logs/v0.6.0-replication-2026-12.md`):
+
+| Suite | Runs | Total v2 HDF5 cache | Sum wall / Sum CPU | Peak single-run RSS | Reproduction / Exactness |
+|---|---:|---:|---:|---:|---|
+| Step A `ldetect_original` sentinel A/B (`4d4dde5` → `e58e3e9`, `workers=4`) | 12 | — | 2,966 s → **719 s** (**4.13×**) / 9,096 s → **2,027 s** (**4.49×**) | 4,059 → **907 MiB** (**−77.7%**, `EUR chr6`) | 12/12 exact widths, loci & byte-identical BEDs |
+| Step A `MacDonald2022` sentinel A/B (`4d4dde5` → `e58e3e9`/`d9a7ed1`, `uint8`, `workers=4`) | 6 | — | 513 s → **204 s** (**2.51×**) / 1,660 s → **604 s** (**2.75×**) | 1,568 → **444 MiB** (**−71.7%**) | 6/6 exact widths, all 4 subsets & byte-identical BEDs |
+| Step B `ldetect_original` (AFR/ASN/EUR chr1–22) | 66 | **424.08 GB** (−51.6% vs v1 876.43 GB) | 11,561 s / 7.02 h | 1,165.7 MiB (`EUR chr2`) | All 66 match 2026-07-03 published-BED baseline to 4 dp; EUR 22/22 byte-identical vs v0.5.3 |
+| Step D `MacDonald2022` (4 primary tracks chr1–22, `uint8`, all 4 subsets) | 88 | **273.58 GB** | 12,607 s / 12.12 h | 862.9 MiB (`pyrho_AFR chr2`) | `EUR` exact (1.000/0.999/1.000); all 3 `pyrho_*` tracks match or slightly improve vs Jul 2026 |
+| Step C `oaconvolve` vs direct audit | 242 | — | — | — | **0 / 242** mismatches (66 `symmetric` + 176 `scipy-periodic`) |
+
+**CLI:** added `--covariance-compression lz4` on `ldetect run` and `ldetect calc-covariance` (default remains `zstd`, now at level 1), and `--allow-nonmonotonic-map` on `ldetect run`, `ldetect partition-chromosome`, and `ldetect calc-covariance` (non-monotonic maps now fail fast by default).
 
 ---

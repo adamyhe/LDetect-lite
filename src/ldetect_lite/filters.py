@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -20,6 +21,7 @@ try:
 
     _HAVE_NUMBA = True
     _numba_nogil_decorator = njit(nogil=True, fastmath=True, cache=True)
+    _numba_nogil_strict_decorator = njit(nogil=True, cache=True)
 
     def _njit_nogil(fn: _F) -> _F:
         """JIT-compile with the GIL released.
@@ -43,10 +45,21 @@ try:
         convolution that was tried and reverted (docs/optimizations.md #11).
         """
         return cast(_F, _numba_nogil_decorator(fn))
+
+    def _njit_nogil_strict(fn: _F) -> _F:
+        """JIT-compile with ``nogil=True`` and IEEE-754 semantics (no fastmath).
+
+        Required for non-finite checks (``math.isfinite``), which LLVM may
+        optimize away under ``fastmath=True`` (``-ffinite-math-only``).
+        """
+        return cast(_F, _numba_nogil_strict_decorator(fn))
 except ImportError:
     _HAVE_NUMBA = False
 
     def _njit_nogil(fn: _F) -> _F:
+        return fn
+
+    def _njit_nogil_strict(fn: _F) -> _F:
         return fn
 
 
@@ -131,6 +144,103 @@ def _convolve1d_reflect_range(
         for k in range(klen):
             s += padded_slice[i + k] * conv_kernel[k]
         out_slice[i] = s
+
+
+_FFT_MIN_WIDTH = 64
+_FFT_MAX_DYNAMIC_RANGE = 1e6
+_FFT_MAX_ABS = 1e150
+
+
+@_njit_nogil_strict
+def _is_oaconvolve_safe(arr: np.ndarray) -> bool:
+    """Return True iff ``arr`` is numerically safe for FFT overlap-add.
+
+    FFT overlap-add convolution has two failure modes avoided by direct
+    convolution:
+      1. Non-finite entries (``inf`` / ``nan``) poison entire FFT blocks with
+         ``nan`` via ``inf * 0`` in the inverse transform.
+      2. Extreme dynamic range (e.g., ``1e30``–``1e300`` spikes from
+         non-monotonic genetic maps) causes ``~1e-15 * max(|arr|)`` spectral
+         leakage across every locus in the overlap-add block, swamping true
+         local minima.
+    """
+    n = arr.shape[0]
+    max_abs = 0.0
+    for i in range(n):
+        v = arr[i]
+        if not math.isfinite(v):
+            return False
+        av = abs(v)
+        if av > max_abs:
+            max_abs = av
+    if max_abs == 0.0:
+        return True
+    if max_abs > _FFT_MAX_ABS:
+        return False
+    floor = max_abs / _FFT_MAX_DYNAMIC_RANGE
+    nz_count = 0
+    below_count = 0
+    for i in range(n):
+        av = abs(arr[i])
+        if av > 0.0:
+            nz_count += 1
+            if av < floor:
+                below_count += 1
+    return below_count * 100 < nz_count
+
+
+@_njit_nogil
+def _snap_constant_windows(
+    padded: np.ndarray,
+    k_lo: int,
+    eff_klen: int,
+    out: np.ndarray,
+) -> None:
+    """Snap output entries whose nonzero-kernel support is constant in ``padded``.
+
+    FFT/overlap-add convolution injects ~1e-16 non-shift-invariant rounding
+    noise across flat stretches, which causes ``argrelextrema(..., np.less)``
+    to fire spuriously. Snapping every window whose nonzero kernel taps all
+    see the same input value restores exact flat-plateau invariance in O(N).
+    """
+    n_out = out.shape[0]
+    if n_out == 0:
+        return
+    if eff_klen <= 1:
+        for i in range(n_out):
+            out[i] = padded[k_lo + i]
+        return
+    run_len = 1
+    total = n_out + eff_klen - 1
+    for t in range(1, total):
+        val = padded[k_lo + t]
+        if val == padded[k_lo + t - 1]:
+            run_len += 1
+        else:
+            run_len = 1
+        if run_len >= eff_klen:
+            out[t - eff_klen + 1] = val
+
+
+def _convolve1d_reflect_oaconvolve(arr: np.ndarray, kernel: np.ndarray) -> np.ndarray:
+    """O(N log W) overlap-add FFT convolution with exact flat-plateau snapping."""
+    n = arr.shape[0]
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+    klen = kernel.shape[0]
+    width = klen // 2
+    padded = _pad_reflect(arr, width)
+    out = np.asarray(sig.oaconvolve(padded, kernel, mode="valid"), dtype=np.float64)
+    # Trim leading/trailing exact-zero taps of the reversed convolution kernel
+    # (e.g., both endpoints of symmetric Hann, or the last tap of scipy-periodic)
+    # so constant plateaus remain exact even where an endpoint zero tap meets a step.
+    conv_kernel = kernel[::-1]
+    nz = np.flatnonzero(conv_kernel != 0.0)
+    if nz.size > 0:
+        k_lo = int(nz[0])
+        eff_klen = int(nz[-1]) - k_lo + 1
+        _snap_constant_windows(padded, k_lo, eff_klen, out)
+    return out
 
 
 def _chunk_bounds(n: int, workers: int) -> list[tuple[int, int]]:
@@ -262,12 +372,15 @@ def apply_filter_serial(
     width: int,
     window_mode: str = "symmetric",
 ) -> FilterResult:
-    """Apply the serial direct-convolution filter implementation."""
+    """Apply the serial convolution filter implementation."""
     window = _filter_window(width, window_mode)
     kernel = window / window.sum()
     if _HAVE_NUMBA:
         arr = np.ascontiguousarray(np_init_array, dtype=np.float64)
-        smoothed = _convolve1d_reflect(arr, kernel)
+        if width >= _FFT_MIN_WIDTH and _is_oaconvolve_safe(arr):
+            smoothed = _convolve1d_reflect_oaconvolve(arr, kernel)
+        else:
+            smoothed = _convolve1d_reflect(arr, kernel)
     else:
         # Numba is a hard dependency (pyproject.toml), so this path should be
         # unreachable in a correctly-installed environment. But falling back
@@ -285,8 +398,7 @@ def apply_filter_threaded(
     window_mode: str = "symmetric",
     workers: int = 1,
 ) -> FilterResult:
-    """Apply the row-chunked threaded filter implementation with a scoped
-    worker count."""
+    """Apply the filter implementation with a scoped worker count."""
     if workers < 1:
         raise ValueError("filter_workers must be >= 1")
     if workers == 1 or not _HAVE_NUMBA:
@@ -295,7 +407,10 @@ def apply_filter_threaded(
     window = _filter_window(width, window_mode)
     kernel = window / window.sum()
     arr = np.ascontiguousarray(np_init_array, dtype=np.float64)
-    smoothed = _convolve1d_reflect_threaded(arr, kernel, workers)
+    if width >= _FFT_MIN_WIDTH and _is_oaconvolve_safe(arr):
+        smoothed = _convolve1d_reflect_oaconvolve(arr, kernel)
+    else:
+        smoothed = _convolve1d_reflect_threaded(arr, kernel, workers)
     return _filter_result(width, window, smoothed)
 
 

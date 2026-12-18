@@ -349,6 +349,7 @@ def chromosome_separation_samples(
     seed: int = 1,
     chunk_rows: int = 1_000_000,
     workers: int = 1,
+    executor: ProcessPoolExecutor | None = None,
 ) -> SeparationSamples:
     """Randomly sample r^2 values per category, aggregated across every
     boundary in *boundaries* (a chromosome's own computed breakpoints).
@@ -393,11 +394,17 @@ def chromosome_separation_samples(
             category: BottomKSampler(sample_limit, np.random.default_rng(seed))
             for category in CATEGORY_ORDER
         }
-        with ProcessPoolExecutor(max_workers=n_tasks) as pool:
-            for partial in pool.map(_sample_boundaries_worker, task_args):
+        if executor is not None:
+            for partial in executor.map(_sample_boundaries_worker, task_args):
                 for category in CATEGORY_ORDER:
                     keys, vals, seen = partial[category]
                     merged[category].extend_with_keys(keys, vals, seen)
+        else:
+            with ProcessPoolExecutor(max_workers=n_tasks) as pool:
+                for partial in pool.map(_sample_boundaries_worker, task_args):
+                    for category in CATEGORY_ORDER:
+                        keys, vals, seen = partial[category]
+                        merged[category].extend_with_keys(keys, vals, seen)
         return {category: merged[category].sample() for category in CATEGORY_ORDER}
 
     rng = np.random.default_rng(seed)

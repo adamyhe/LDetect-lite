@@ -70,11 +70,12 @@ def register(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[ty
     )
     p.add_argument(
         "--covariance-compression",
-        choices=("lzf", "zstd"),
+        choices=("lzf", "zstd", "lz4"),
         default="zstd",
         help=(
             "HDF5 compression codec for the covariance partition. 'zstd' is "
-            "smaller and faster to read/write than 'lzf' at equal precision "
+            "smaller and faster to read/write than 'lzf' at equal precision; "
+            "'lz4' trades ~10%% larger caches for faster decompression "
             "(default: zstd)."
         ),
     )
@@ -84,9 +85,19 @@ def register(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[ty
         default="bitpacked",
         help=(
             "Pair-count backend for compact covariance output. 'bitpacked' "
-            "uses packed haplotypes and popcounts; 'uint8' keeps the older "
-            "array-sum backend available for reference and diagnostics "
-            "(default: bitpacked)."
+            "uses packed haplotypes and popcounts for pairwise intersections; "
+            "'uint8' keeps the older array-sum backend available for reference "
+            "and diagnostics (default: bitpacked)."
+        ),
+    )
+    p.add_argument(
+        "--allow-nonmonotonic-map",
+        action="store_true",
+        help=(
+            "Allow non-monotonic genetic maps and exponential LD-decay "
+            "overflows (for reproducing legacy runs on buggy maps such as "
+            "MacDonald et al. 2022 published pyrho maps). By default, "
+            "decreasing genetic positions raise an error."
         ),
     )
     p.set_defaults(func=_run)
@@ -112,6 +123,7 @@ def _run(args: argparse.Namespace) -> int:
             compression=args.covariance_compression,
             compact_output=args.ld_kernel == "bitpacked",
             ld_kernel=args.ld_kernel,
+            allow_nonmonotonic_map=args.allow_nonmonotonic_map,
         )
     except ValueError as e:
         print(f"Error: {e}", file=sys.stderr)

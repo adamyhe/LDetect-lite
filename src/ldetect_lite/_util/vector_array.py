@@ -62,6 +62,7 @@ def _accumulate_vector_chunk_same_grid_impl(
     center_left: int,
     center_right: int,
     partition_sums: np.ndarray,
+    skip_odd_lo0: bool,
 ) -> tuple[int, int]:
     """Fast path when ``diag_pos`` and ``loci`` are identical sorted arrays.
 
@@ -126,10 +127,102 @@ def _accumulate_vector_chunk_same_grid_impl(
         d_hi = diag_val[hi_idx]
         if d_hi <= 0.0:
             continue
-        if (((hi_idx - lo_idx) & 1) != 0) and lo_idx == 0:
+        if skip_odd_lo0 and (((hi_idx - lo_idx) & 1) != 0) and lo_idx == 0:
             continue
         center_idx = (lo_idx + hi_idx) >> 1
         if center_idx < center_left or center_idx >= center_right:
+            continue
+        s = row_shrink[k]
+        partition_sums[center_idx] += (s * s) / (d_lo * d_hi)
+        accumulated += 1
+
+    return accumulated, unmatched_lo
+
+
+@_njit_cache
+def _accumulate_vector_chunk_same_grid_owned_impl(
+    loci: np.ndarray,
+    diag_val: np.ndarray,
+    row_lo: np.ndarray,
+    row_hi: np.ndarray,
+    row_shrink: np.ndarray,
+    center_left: int,
+    center_right: int,
+    center_min_lo: np.ndarray,
+    center_max_hi: np.ndarray,
+    center_first_lo: np.ndarray,
+    partition_sums: np.ndarray,
+) -> tuple[int, int]:
+    """Owned-only fast path with exact per-center partition-owner bounds.
+
+    Enforces ``center_min_lo[c] <= lo`` and ``hi <= center_max_hi[c]`` (plus
+    ``center_first_lo[c]`` for the odd-index-delta rule) so owned-only
+    partitions match non-owned-only / original LDetect across centromere gaps
+    and partition midpoints.
+    """
+    n = row_lo.shape[0]
+    m = loci.shape[0]
+    accumulated = 0
+    unmatched_lo = 0
+    prev_lo = np.int64(-1)
+    has_prev = False
+    lo_idx = -1
+    d_lo = 0.0
+    lo_cursor = 0
+    hi_cursor = 0
+
+    for k in range(n):
+        lo = np.int64(row_lo[k])
+        if (not has_prev) or lo != prev_lo:
+            prev_lo = lo
+            has_prev = True
+            if lo_cursor < m and loci[lo_cursor] <= lo:
+                while lo_cursor < m and loci[lo_cursor] < lo:
+                    lo_cursor += 1
+                if lo_cursor < m and loci[lo_cursor] == lo:
+                    lo_idx = lo_cursor
+                else:
+                    lo_idx = -1
+            else:
+                lo_idx = _bsearch_from(loci, 0, lo)
+                if lo_idx >= 0:
+                    lo_cursor = lo_idx
+            if lo_idx < 0:
+                unmatched_lo += 1
+                d_lo = 0.0
+            else:
+                d_lo = diag_val[lo_idx]
+            hi_cursor = lo_idx if lo_idx >= 0 else 0
+
+        if lo_idx < 0 or d_lo <= 0.0:
+            continue
+
+        hi = np.int64(row_hi[k])
+        if hi == lo:
+            hi_idx = lo_idx
+        elif hi_cursor < m and loci[hi_cursor] <= hi:
+            if loci[hi_cursor] == hi:
+                hi_idx = hi_cursor
+            else:
+                hi_idx = _bsearch_from(loci, hi_cursor + 1, hi)
+                if hi_idx >= 0:
+                    hi_cursor = hi_idx
+        else:
+            hi_idx = _bsearch_from(loci, 0, hi)
+            if hi_idx >= 0:
+                hi_cursor = hi_idx
+
+        if hi_idx < 0:
+            continue
+        d_hi = diag_val[hi_idx]
+        if d_hi <= 0.0:
+            continue
+        center_idx = (lo_idx + hi_idx) >> 1
+        if center_idx < center_left or center_idx >= center_right:
+            continue
+        if lo < center_min_lo[center_idx] or hi > center_max_hi[center_idx]:
+            continue
+        if lo == center_first_lo[center_idx] and (((hi_idx - lo_idx) & 1) != 0):
             continue
         s = row_shrink[k]
         partition_sums[center_idx] += (s * s) / (d_lo * d_hi)
@@ -149,6 +242,7 @@ def _accumulate_vector_chunk_general_impl(
     center_left: int,
     center_right: int,
     partition_sums: np.ndarray,
+    skip_odd_lo0: bool,
 ) -> tuple[int, int]:
     """General path when ``diag_pos`` and ``loci`` may differ."""
     n = row_lo.shape[0]
@@ -219,7 +313,7 @@ def _accumulate_vector_chunk_general_impl(
         )
         if hi_idx < 0:
             continue
-        if (((hi_idx - lo_idx) & 1) != 0) and lo_idx == 0:
+        if skip_odd_lo0 and (((hi_idx - lo_idx) & 1) != 0) and lo_idx == 0:
             continue
         center_idx = (lo_idx + hi_idx) >> 1
         if center_idx < center_left or center_idx >= center_right:
@@ -257,6 +351,10 @@ class _DiagVectorProfile(TypedDict, total=False):
     chunks: int
 
 
+# (span_start, span_end, center_lower_bound, center_lower_inclusive, end_locus)
+OwnerSpan = tuple[int, int, int, bool, int]
+
+
 @dataclass(frozen=True)
 class _DiagVectorPartitionPlan:
     p_index: int
@@ -266,6 +364,48 @@ class _DiagVectorPartitionPlan:
     center_lower_bound: int
     center_lower_inclusive: bool
     checkpoint: str
+    owner_spans: tuple[OwnerSpan, ...] = ()
+
+
+def _build_owned_center_bounds(
+    loci: np.ndarray,
+    owner_spans: tuple[OwnerSpan, ...],
+    snp_last: int,
+    partition_start: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return per-center ``(min_lo, max_hi, first_lo)`` for owned-only accumulation.
+
+    In non-owned-only (and original LDetect) mode, each center locus ``c`` is
+    accumulated exclusively by the single partition ``P_j = [s_j, e_j]`` whose
+    center interval owns ``c``, using only pairs ``(lo, hi)`` with
+    ``s_j <= lo <= hi <= e_j`` (and skipping odd index deltas when ``lo`` is
+    the first locus of ``P_j``). Enforcing these per-center bounds in
+    owned-only mode prevents cross-centromere / partition-midpoint spillover
+    and reproduces the non-owned-only vector exactly.
+    """
+    m = loci.shape[0]
+    i64_max = np.iinfo(np.int64).max
+    min_lo = np.full(m, i64_max, dtype=np.int64)
+    max_hi = np.full(m, -1, dtype=np.int64)
+    first_lo = np.full(m, -1, dtype=np.int64)
+    if m == 0:
+        return min_lo, max_hi, first_lo
+    loci_i64 = loci.astype(np.int64, copy=False)
+    for span_start, span_end, clb, cli, span_end_locus in owner_spans:
+        center_hi = min(span_end_locus, snp_last)
+        c_left = int(
+            np.searchsorted(loci_i64, clb, side="left" if cli else "right")
+        )
+        c_right = int(np.searchsorted(loci_i64, center_hi, side="right"))
+        if c_left >= c_right:
+            continue
+        min_lo[c_left:c_right] = span_start
+        max_hi[c_left:c_right] = span_end
+        if span_start >= partition_start:
+            first_idx = int(np.searchsorted(loci_i64, span_start, side="left"))
+            if first_idx < m and int(loci_i64[first_idx]) <= span_end:
+                first_lo[c_left:c_right] = int(loci_i64[first_idx])
+    return min_lo, max_hi, first_lo
 
 
 @dataclass(frozen=True)
@@ -362,6 +502,7 @@ def write_diag_vector_array(
                 center_lower_bound=plan.center_lower_bound,
                 center_lower_inclusive=plan.center_lower_inclusive,
                 checkpoint=checkpoint,
+                owner_spans=plan.owner_spans,
             )
             current_locus = _merge_diag_vector_partition_result(
                 result=result,
@@ -391,7 +532,7 @@ def _plan_diag_vector_partitions(
     snp_last: int,
 ) -> list[_DiagVectorPartitionPlan]:
     """Plan matrix-to-vector partitions with independent center-locus bounds."""
-    plans: list[_DiagVectorPartitionPlan] = []
+    raw: list[tuple[int, int, int, int | None, int, bool, int, str]] = []
     previous_end_locus: int | None = None
     for p_index, (start, end) in enumerate(partitions):
         checkpoint = _partition_checkpoint_label(p_index, start, end)
@@ -412,6 +553,37 @@ def _plan_diag_vector_partitions(
             end_locus = int((end + next_start) / 2)
         else:
             end_locus = snp_last
+        raw.append(
+            (
+                p_index,
+                start,
+                end,
+                next_start,
+                center_lower_bound,
+                center_lower_inclusive,
+                end_locus,
+                checkpoint,
+            )
+        )
+        previous_end_locus = end_locus
+
+    all_spans: list[OwnerSpan] = [
+        (s, e, clb, cli, el) for (_, s, e, _, clb, cli, el, _) in raw
+    ]
+    plans: list[_DiagVectorPartitionPlan] = []
+    for (
+        p_index,
+        start,
+        end,
+        next_start,
+        center_lower_bound,
+        center_lower_inclusive,
+        _end_locus,
+        checkpoint,
+    ) in raw:
+        overlapping = tuple(
+            span for span in all_spans if span[4] >= start and span[2] <= end
+        )
         plans.append(
             _DiagVectorPartitionPlan(
                 p_index=p_index,
@@ -421,9 +593,9 @@ def _plan_diag_vector_partitions(
                 center_lower_bound=center_lower_bound,
                 center_lower_inclusive=center_lower_inclusive,
                 checkpoint=checkpoint,
+                owner_spans=overlapping,
             )
         )
-        previous_end_locus = end_locus
     return plans
 
 
@@ -452,6 +624,7 @@ def _write_diag_vector_array_hdf5_parallel(
             plan.center_lower_bound,
             plan.center_lower_inclusive,
             plan.checkpoint,
+            plan.owner_spans,
         )
         for plan in plans
     ]
@@ -512,6 +685,7 @@ def _compute_diag_vector_partition_hdf5_worker(
         int,
         bool,
         str,
+        tuple[OwnerSpan, ...],
     ],
 ) -> _DiagVectorPartitionResult:
     (
@@ -525,6 +699,7 @@ def _compute_diag_vector_partition_hdf5_worker(
         center_lower_bound,
         center_lower_inclusive,
         checkpoint,
+        owner_spans,
     ) = args
     return _compute_diag_vector_partition_hdf5(
         name=name,
@@ -537,6 +712,7 @@ def _compute_diag_vector_partition_hdf5_worker(
         center_lower_bound=center_lower_bound,
         center_lower_inclusive=center_lower_inclusive,
         checkpoint=checkpoint,
+        owner_spans=owner_spans,
     )
 
 
@@ -586,6 +762,7 @@ def _process_diag_vector_partition(
     center_lower_bound: int,
     center_lower_inclusive: bool,
     checkpoint: str,
+    owner_spans: tuple[OwnerSpan, ...] = (),
 ) -> _DiagVectorPartitionResult:
     """Process one matrix-to-vector partition and return the next locus state."""
     if partition_arrays is None:
@@ -600,6 +777,7 @@ def _process_diag_vector_partition(
             center_lower_bound=center_lower_bound,
             center_lower_inclusive=center_lower_inclusive,
             checkpoint=checkpoint,
+            owner_spans=owner_spans,
         )
 
     return _compute_diag_vector_partition_array(
@@ -731,6 +909,7 @@ def _compute_diag_vector_partition_hdf5(
     center_lower_bound: int,
     center_lower_inclusive: bool,
     checkpoint: str,
+    owner_spans: tuple[OwnerSpan, ...] = (),
 ) -> _DiagVectorPartitionResult:
     """Process one HDF5 partition with chunked normalization and accumulation."""
     path = store.partition_path(name, start, end)
@@ -746,9 +925,22 @@ def _compute_diag_vector_partition_hdf5(
     with open_covariance_reader(path, start, end) as reader:
         open_seconds = time.perf_counter() - open_start
         _log_vector_checkpoint(f"{checkpoint}_hdf5_open_end")
+        is_owned_only = reader.owned_only
+        _log_vector_checkpoint(f"{checkpoint}_diag_lookup_start")
+        diag_start = time.perf_counter()
+        diag_pos, diag_val = reader.read_diagonal()
+        diag_mask = (diag_pos >= start) & (diag_pos <= end)
+        diag_pos = diag_pos[diag_mask]
+        diag_val = diag_val[diag_mask]
+        diag_seconds = time.perf_counter() - diag_start
+        _log_vector_checkpoint(f"{checkpoint}_diag_lookup_end")
+
         _log_vector_checkpoint(f"{checkpoint}_loci_pass_start")
         loci_start = time.perf_counter()
-        loci = _chunked_owned_loci(reader, start, end)
+        if is_owned_only:
+            loci = _position_array(diag_pos)
+        else:
+            loci = _chunked_owned_loci(reader, start, end)
         loci_seconds = time.perf_counter() - loci_start
         _log_vector_checkpoint(f"{checkpoint}_loci_pass_end")
         if loci.size == 0:
@@ -766,15 +958,6 @@ def _compute_diag_vector_partition_hdf5(
             end_locus = int(in_requested_range[-1])
             write_cutoff = end_locus
 
-        _log_vector_checkpoint(f"{checkpoint}_diag_lookup_start")
-        diag_start = time.perf_counter()
-        diag_pos, diag_val = reader.read_diagonal()
-        diag_mask = (diag_pos >= start) & (diag_pos <= end)
-        diag_pos = diag_pos[diag_mask]
-        diag_val = diag_val[diag_mask]
-        diag_seconds = time.perf_counter() - diag_start
-        _log_vector_checkpoint(f"{checkpoint}_diag_lookup_end")
-
         _log_vector_checkpoint(f"{checkpoint}_chunked_r2_accum_start")
         partition_sums = np.zeros(loci.size, dtype=np.float64)
         profile: _DiagVectorProfile = {
@@ -789,15 +972,28 @@ def _compute_diag_vector_partition_hdf5(
             "rows_accumulated": 0,
             "chunks": 0,
         }
-        center_hi = min(end_locus, snp_last)
-        center_left = int(
-            np.searchsorted(
-                loci,
-                center_lower_bound,
-                side="left" if center_lower_inclusive else "right",
+        center_min_lo: np.ndarray | None = None
+        center_max_hi: np.ndarray | None = None
+        center_first_lo: np.ndarray | None = None
+        if is_owned_only:
+            center_left = 0
+            center_right = int(np.searchsorted(loci, snp_last, side="right"))
+            skip_odd_lo0 = center_lower_inclusive
+            if owner_spans:
+                center_min_lo, center_max_hi, center_first_lo = (
+                    _build_owned_center_bounds(loci, owner_spans, snp_last, start)
+                )
+        else:
+            center_hi = min(end_locus, snp_last)
+            center_left = int(
+                np.searchsorted(
+                    loci,
+                    center_lower_bound,
+                    side="left" if center_lower_inclusive else "right",
+                )
             )
-        )
-        center_right = int(np.searchsorted(loci, center_hi, side="right"))
+            center_right = int(np.searchsorted(loci, center_hi, side="right"))
+            skip_odd_lo0 = True
         if diag_pos.size and center_left < center_right:
             chunk_iter = reader.iter_owned_rows(
                 start,
@@ -826,6 +1022,11 @@ def _compute_diag_vector_partition_hdf5(
                     center_right=center_right,
                     partition_sums=partition_sums,
                     profile=profile,
+                    same_grid=True if is_owned_only else None,
+                    skip_odd_lo0=skip_odd_lo0,
+                    center_min_lo=center_min_lo,
+                    center_max_hi=center_max_hi,
+                    center_first_lo=center_first_lo,
                 )
         _log_vector_checkpoint(f"{checkpoint}_chunked_r2_accum_end")
         log_debug(
@@ -887,6 +1088,10 @@ def _accumulate_vector_chunk(
     partition_sums: np.ndarray,
     profile: _DiagVectorProfile | None = None,
     same_grid: bool | None = None,
+    skip_odd_lo0: bool = True,
+    center_min_lo: np.ndarray | None = None,
+    center_max_hi: np.ndarray | None = None,
+    center_first_lo: np.ndarray | None = None,
 ) -> int:
     """Normalize one row chunk and add center-locus sums into ``partition_sums``.
 
@@ -911,16 +1116,36 @@ def _accumulate_vector_chunk(
         )
     )
     if is_same_grid:
-        accumulated, unmatched_lo = _accumulate_vector_chunk_same_grid_impl(
-            loci_i64,
-            diag_val_f64,
-            row_lo,
-            row_hi,
-            shrink_f64,
-            center_left,
-            center_right,
-            partition_sums,
-        )
+        if (
+            center_min_lo is not None
+            and center_max_hi is not None
+            and center_first_lo is not None
+        ):
+            accumulated, unmatched_lo = _accumulate_vector_chunk_same_grid_owned_impl(
+                loci_i64,
+                diag_val_f64,
+                row_lo,
+                row_hi,
+                shrink_f64,
+                center_left,
+                center_right,
+                center_min_lo,
+                center_max_hi,
+                center_first_lo,
+                partition_sums,
+            )
+        else:
+            accumulated, unmatched_lo = _accumulate_vector_chunk_same_grid_impl(
+                loci_i64,
+                diag_val_f64,
+                row_lo,
+                row_hi,
+                shrink_f64,
+                center_left,
+                center_right,
+                partition_sums,
+                skip_odd_lo0,
+            )
     else:
         accumulated, unmatched_lo = _accumulate_vector_chunk_general_impl(
             loci_i64,
@@ -932,6 +1157,7 @@ def _accumulate_vector_chunk(
             center_left,
             center_right,
             partition_sums,
+            skip_odd_lo0,
         )
     if profile is not None:
         profile["rows_accumulated"] += int(accumulated)

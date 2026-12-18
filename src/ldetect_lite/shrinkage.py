@@ -491,13 +491,13 @@ def _pairwise_ld_compact_chunk_impl(
     theta: float,
     cutoff: float,
     i_start: int,
+    i_stop: int,
     target_rows: int,
     capacity: int,
 ) -> tuple[int, np.ndarray, np.ndarray, np.ndarray]:
     """Generate one bounded compact-output chunk with the uint8 backend."""
     n_haps = hap_mat.shape[1]
     n_total = float(n_haps)
-    n_snps = hap_mat.shape[0]
     shrink_scale = (1.0 - theta) * (1.0 - theta)
     diag_adjust = (theta / 2.0) * (1.0 - theta / 2.0)
 
@@ -507,7 +507,7 @@ def _pairwise_ld_compact_chunk_impl(
 
     cnt = 0
     i = i_start
-    while i < n_snps:
+    while i < i_stop:
         gpos1 = gpos_arr[i]
         j_stop = j_stop_by_i[i]
         n1x = hap_sums[i]
@@ -558,15 +558,16 @@ def _pairwise_ld_compact_chunk_bitpacked_impl(
     theta: float,
     cutoff: float,
     i_start: int,
+    i_stop: int,
     target_rows: int,
     capacity: int,
 ) -> tuple[int, np.ndarray, np.ndarray, np.ndarray]:
     """Generate one bounded compact-output chunk with packed haplotypes."""
     n_total = float(n_haps)
-    n_snps = packed_hap_mat.shape[0]
     n_words = packed_hap_mat.shape[1]
     shrink_scale = (1.0 - theta) * (1.0 - theta)
     diag_adjust = (theta / 2.0) * (1.0 - theta / 2.0)
+    f_arr = hap_sums / n_total
 
     ii = np.empty(capacity, dtype=np.int32)
     jj = np.empty(capacity, dtype=np.int32)
@@ -574,11 +575,11 @@ def _pairwise_ld_compact_chunk_bitpacked_impl(
 
     cnt = 0
     i = i_start
-    while i < n_snps:
+    while i < i_stop:
         gpos1 = gpos_arr[i]
         j_stop = j_stop_by_i[i]
         n1x = hap_sums[i]
-        f1 = n1x / n_total
+        f1 = f_arr[i]
         has_prev_gpos = False
         prev_gpos_j = 0.0
         prev_ee = 1.0
@@ -592,9 +593,8 @@ def _pairwise_ld_compact_chunk_bitpacked_impl(
                         packed_hap_mat[i, word] & packed_hap_mat[j, word]
                     )
                 n11 = float(n11_count)
-            nx1 = hap_sums[j]
             f11 = n11 / n_total
-            f2 = nx1 / n_total
+            f2 = f_arr[j]
             d_naive = f11 - f1 * f2
             gpos_j = gpos_arr[j]
             df = gpos_j - gpos1
@@ -704,6 +704,8 @@ def _compact_pair_chunks_single_pass(
     theta: float,
     cutoff: float,
     chunk_rows: int,
+    i_begin: int = 0,
+    i_end: int | None = None,
 ) -> Iterator[CovarianceRowChunk]:
     """Stream compact rows without pre-counting pairs.
 
@@ -711,11 +713,12 @@ def _compact_pair_chunks_single_pass(
     size is reached. This avoids the historical two-pass compact-output path.
     """
     target_rows = max(int(chunk_rows), 1)
-    capacity = target_rows + hap_mat.shape[0]
-    i_start = 0
     n_snps = hap_mat.shape[0]
-    while i_start < n_snps:
-        i_stop, ii, jj, shrink_ld = _pairwise_ld_compact_chunk_impl(
+    capacity = target_rows + n_snps
+    i_start = max(0, i_begin)
+    i_limit = n_snps if i_end is None else min(n_snps, max(i_start, i_end))
+    while i_start < i_limit:
+        i_next, ii, jj, shrink_ld = _pairwise_ld_compact_chunk_impl(
             hap_mat,
             gpos_arr,
             hap_sums,
@@ -725,6 +728,7 @@ def _compact_pair_chunks_single_pass(
             theta,
             cutoff,
             i_start,
+            i_limit,
             target_rows,
             capacity,
         )
@@ -734,9 +738,9 @@ def _compact_pair_chunks_single_pass(
                 hi=pos_arr[jj],
                 shrink_ld=shrink_ld,
             )
-        if i_stop <= i_start:
+        if i_next <= i_start:
             raise RuntimeError("compact covariance chunk generation did not advance")
-        i_start = i_stop
+        i_start = i_next
 
 
 def _compact_pair_chunks_single_pass_bitpacked(
@@ -751,6 +755,8 @@ def _compact_pair_chunks_single_pass_bitpacked(
     theta: float,
     cutoff: float,
     chunk_rows: int,
+    i_begin: int = 0,
+    i_end: int | None = None,
 ) -> Iterator[CovarianceRowChunk]:
     """Stream compact rows from a bit-packed haplotype matrix.
 
@@ -758,11 +764,12 @@ def _compact_pair_chunks_single_pass_bitpacked(
     intersections with popcounts over packed ``uint64`` words.
     """
     target_rows = max(int(chunk_rows), 1)
-    capacity = target_rows + packed_hap_mat.shape[0]
-    i_start = 0
     n_snps = packed_hap_mat.shape[0]
-    while i_start < n_snps:
-        i_stop, ii, jj, shrink_ld = _pairwise_ld_compact_chunk_bitpacked_impl(
+    capacity = target_rows + n_snps
+    i_start = max(0, i_begin)
+    i_limit = n_snps if i_end is None else min(n_snps, max(i_start, i_end))
+    while i_start < i_limit:
+        i_next, ii, jj, shrink_ld = _pairwise_ld_compact_chunk_bitpacked_impl(
             packed_hap_mat,
             gpos_arr,
             hap_sums,
@@ -773,6 +780,7 @@ def _compact_pair_chunks_single_pass_bitpacked(
             theta,
             cutoff,
             i_start,
+            i_limit,
             target_rows,
             capacity,
         )
@@ -782,9 +790,9 @@ def _compact_pair_chunks_single_pass_bitpacked(
                 hi=pos_arr[jj],
                 shrink_ld=shrink_ld,
             )
-        if i_stop <= i_start:
+        if i_next <= i_start:
             raise RuntimeError("bitpacked compact chunk generation did not advance")
-        i_start = i_stop
+        i_start = i_next
 
 
 def _profile_next_chunks(
@@ -824,19 +832,24 @@ def _build_covariance_inputs(
     ne: float,
     n_ind: int,
     cutoff: float,
+    *,
+    allow_nonmonotonic_map: bool = False,
 ) -> _CovarianceInputs:
     """Convert parsed haplotypes into arrays shared by all pair kernels."""
+    pos_arr = np.array(panel.positions, dtype=np.int32)
     gpos_arr = np.array(
         [pos2gpos[p] for p in panel.positions], dtype=np.float64
     )  # (n_snps,)
-    hap_sums = panel.hap_sums
-    assume_monotonic_gpos = bool(
-        gpos_arr.size <= 1 or np.all(np.diff(gpos_arr) >= 0.0)
+    assume_monotonic_gpos = _validate_genetic_map_monotonicity(
+        pos_arr,
+        gpos_arr,
+        allow_nonmonotonic_map=allow_nonmonotonic_map,
+        context="calc_covariance",
     )
+    hap_sums = panel.hap_sums
     j_stop_by_i = _genetic_stop_bounds_impl(
         gpos_arr, ne, float(n_ind), cutoff, assume_monotonic_gpos
     )
-    pos_arr = np.array(panel.positions, dtype=np.int32)
     assume_sorted_unique_rows = bool(
         pos_arr.size <= 1 or np.all(pos_arr[1:] > pos_arr[:-1])
     )
@@ -852,6 +865,66 @@ def _build_covariance_inputs(
     )
 
 
+def _validate_genetic_map_monotonicity(
+    positions: np.ndarray,
+    gpos: np.ndarray,
+    *,
+    allow_nonmonotonic_map: bool,
+    context: str,
+) -> bool:
+    """Validate finite, monotonically non-decreasing genetic positions.
+
+    Returns ``True`` when *gpos* is monotonically non-decreasing and ``False``
+    when backward jumps exist and *allow_nonmonotonic_map* is ``True``.
+    Always raises :class:`ValueError` on non-finite genetic positions, and
+    raises :class:`ValueError` on backward jumps unless
+    *allow_nonmonotonic_map* is explicitly enabled.
+    """
+    if gpos.size == 0:
+        return True
+    nonfinite = np.flatnonzero(~np.isfinite(gpos))
+    if nonfinite.size > 0:
+        idx = int(nonfinite[0])
+        pos_val = int(positions[idx]) if idx < positions.size else idx
+        raise ValueError(
+            f"{context}: genetic map contains {int(nonfinite.size)} non-finite "
+            f"cM value(s) (first at physical position {pos_val}: {gpos[idx]!r})."
+        )
+    if gpos.size <= 1:
+        return True
+    diffs = np.diff(gpos)
+    bad = np.flatnonzero(diffs < 0.0)
+    if bad.size == 0:
+        return True
+    first = int(bad[0])
+    worst = float(diffs[bad].min())
+    p0 = int(positions[first])
+    p1 = int(positions[first + 1])
+    g0 = float(gpos[first])
+    g1 = float(gpos[first + 1])
+    if not allow_nonmonotonic_map:
+        raise ValueError(
+            f"{context}: genetic map is not monotonically non-decreasing "
+            f"({int(bad.size)} backward jump(s); first at {p0} -> {p1}: "
+            f"{g0:.6g} -> {g1:.6g} cM, worst jump {worst:.6g} cM). "
+            "Negative genetic distances cause Wen/Stephens shrinkage LD "
+            "exponents exp(-4*Ne*df/(2*n)) to grow >1 or overflow float64. "
+            "Fix the genetic map (e.g. re-interpolate with "
+            "`ldetect interpolate-maps --mode hapmap` or `--mode interval`), "
+            "or pass --allow-nonmonotonic-map to opt in to legacy "
+            "non-monotonic behavior."
+        )
+    print(
+        f"Warning ({context}): genetic map is not monotonically non-decreasing "
+        f"({int(bad.size)} backward jump(s); first at {p0} -> {p1}: "
+        f"{g0:.6g} -> {g1:.6g} cM, worst jump {worst:.6g} cM); "
+        "continuing with legacy non-monotonic handling because "
+        "--allow-nonmonotonic-map was set.",
+        file=sys.stderr,
+    )
+    return False
+
+
 # ---------------------------------------------------------------------------
 # Chromosome partitioning  (was P00_00_partition_chromosome.py)
 # ---------------------------------------------------------------------------
@@ -864,6 +937,7 @@ def partition_chromosome(
     window_size: int = 5000,
     ne: float = 11418.0,
     cutoff: float = 1.5e-8,
+    allow_nonmonotonic_map: bool = False,
 ) -> None:
     """Split a chromosome into overlapping windows using a genetic map.
 
@@ -880,12 +954,28 @@ def partition_chromosome(
         window_size: Target number of SNPs per partition window.
         ne: Effective population size.
         cutoff: Minimum recombination fraction threshold for window extension.
+        allow_nonmonotonic_map: If *False* (default), raise :class:`ValueError`
+            when genetic positions decrease along the chromosome. Pass *True*
+            only to reproduce legacy runs on buggy non-monotonic maps.
     """
     with gzip.open(genetic_map_path, "rt") as f:
         map_cols = np.loadtxt(f, usecols=(1, 2), dtype=np.float64, ndmin=2)
 
-    positions: list[int] = map_cols[:, 0].astype(np.int64).tolist()
-    pos2gpos: dict[int, float] = dict(zip(positions, map_cols[:, 1].tolist()))
+    if map_cols.size:
+        pos_arr = map_cols[:, 0].astype(np.int64)
+        gpos_arr = map_cols[:, 1]
+    else:
+        pos_arr = np.empty(0, dtype=np.int64)
+        gpos_arr = np.empty(0, dtype=np.float64)
+    _validate_genetic_map_monotonicity(
+        pos_arr,
+        gpos_arr,
+        allow_nonmonotonic_map=allow_nonmonotonic_map,
+        context="partition_chromosome",
+    )
+
+    positions: list[int] = pos_arr.tolist()
+    pos2gpos: dict[int, float] = dict(zip(positions, gpos_arr.tolist()))
 
     n_snp = len(positions)
     n_chunks = int(math.floor(n_snp / window_size))
@@ -947,6 +1037,10 @@ def calc_covariance(
     ld_kernel: str = "bitpacked",
     profile: dict[str, float] | None = None,
     sidecar: CovarianceSidecarAccumulator | None = None,
+    owned_lo_min: int | None = None,
+    owned_lo_max: int | None = None,
+    owned_lo_min_inclusive: bool = True,
+    allow_nonmonotonic_map: bool = False,
 ) -> None:
     """Calculate the Wen/Stephens shrinkage LD estimate from a VCF/BCF file.
 
@@ -992,10 +1086,14 @@ def calc_covariance(
             into the single-pass compact-output path; on fallback to the
             two-pass path, the sidecar is marked invalid rather than left
             holding a partial, silently-wrong view of the partition.
+        allow_nonmonotonic_map: If *False* (default), raise :class:`ValueError`
+            when genetic positions decrease along the partition. Pass *True*
+            only to reproduce legacy runs on buggy non-monotonic maps.
 
     Raises:
         ValueError: If any individual in *individuals_path* is not present in
-            the VCF/BCF header.
+            the VCF/BCF header, or if genetic positions are non-finite or
+            non-monotonic (unless *allow_nonmonotonic_map* is ``True``).
     """
     from ldetect_lite._util.logging import log_debug
     from ldetect_lite._util.memory import log_memory_checkpoint
@@ -1037,20 +1135,19 @@ def calc_covariance(
         return
 
     array_start = time.perf_counter()
-    inputs = _build_covariance_inputs(panel, pos2gpos, ne, n_ind, cutoff)
+    inputs = _build_covariance_inputs(
+        panel,
+        pos2gpos,
+        ne,
+        n_ind,
+        cutoff,
+        allow_nonmonotonic_map=allow_nonmonotonic_map,
+    )
     log_debug(
         "calc_covariance arrays_built "
         f"n_snps={inputs.pos_arr.size} n_haps={panel.n_haps} "
         f"seconds={time.perf_counter() - array_start:.3f}"
     )
-    if not inputs.assume_monotonic_gpos:
-        print(
-            "Warning: genetic map is not monotonically non-decreasing; "
-            "using the slower per-row genetic-distance scan that matches "
-            "legacy's behavior on such maps instead of the fast two-pointer "
-            "path, which silently assumes monotonicity",
-            file=sys.stderr,
-        )
     if profile is not None:
         profile["array_seconds"] = time.perf_counter() - array_start
     log_memory_checkpoint("calc_covariance_arrays_built", debug=True)
@@ -1064,14 +1161,36 @@ def calc_covariance(
     if compact_output and assume_sorted_unique_rows:
         write_start = time.perf_counter()
         try:
-            if sidecar is not None:
+            is_owned_only = owned_lo_min is not None or owned_lo_max is not None
+            i_begin = (
+                int(
+                    np.searchsorted(
+                        pos_arr,
+                        owned_lo_min,
+                        side="left" if owned_lo_min_inclusive else "right",
+                    )
+                )
+                if owned_lo_min is not None
+                else 0
+            )
+            i_end = (
+                int(np.searchsorted(pos_arr, owned_lo_max, side="right"))
+                if owned_lo_max is not None
+                else int(pos_arr.size)
+            )
+            diag_pos_override: np.ndarray | None = None
+            diag_val_override: np.ndarray | None = None
+            if sidecar is not None or is_owned_only:
                 diag_valid, diag_val_all = _diag_values_impl(
                     hap_sums, float(n_haps), theta, cutoff
                 )
-                sidecar.set_diagonals(
-                    pos_arr[diag_valid].astype(np.int64, copy=False),
-                    diag_val_all[diag_valid],
-                )
+                diag_pos_all = pos_arr[diag_valid].astype(np.int64, copy=False)
+                diag_val_valid = diag_val_all[diag_valid]
+                if sidecar is not None:
+                    sidecar.set_diagonals(diag_pos_all, diag_val_valid)
+                if is_owned_only:
+                    diag_pos_override = diag_pos_all
+                    diag_val_override = diag_val_valid
             if ld_kernel == "bitpacked":
                 # packed at decode time by read_reference_panel(layout="packed")
                 packed_hap_mat = inputs.packed_hap_mat
@@ -1090,6 +1209,8 @@ def calc_covariance(
                     theta,
                     cutoff,
                     compact_chunk_rows,
+                    i_begin=i_begin,
+                    i_end=i_end,
                 )
             else:
                 assert inputs.hap_mat is not None
@@ -1104,6 +1225,8 @@ def calc_covariance(
                     theta,
                     cutoff,
                     compact_chunk_rows,
+                    i_begin=i_begin,
+                    i_end=i_end,
                 )
                 if profile is not None:
                     profile["pack_seconds"] = 0.0
@@ -1117,6 +1240,9 @@ def calc_covariance(
                 chunk_rows=compact_chunk_rows,
                 compression=compression,
                 assume_sorted_unique=True,
+                diag_pos_override=diag_pos_override,
+                diag_val_override=diag_val_override,
+                owned_only=is_owned_only,
             )
             if profile is not None:
                 write_total = time.perf_counter() - write_start

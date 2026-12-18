@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 
 
@@ -53,18 +54,32 @@ def register(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[ty
         metavar="FLOAT",
         help="Recombination fraction threshold for window extension (default: 1.5e-8).",
     )
+    p.add_argument(
+        "--allow-nonmonotonic-map",
+        action="store_true",
+        help=(
+            "Allow non-monotonic genetic maps (for reproducing legacy runs on "
+            "buggy maps such as MacDonald et al. 2022 published pyrho maps). "
+            "By default, decreasing genetic positions raise an error."
+        ),
+    )
     p.set_defaults(func=_run)
 
 
 def _run(args: argparse.Namespace) -> int:
     from ldetect_lite.shrinkage import partition_chromosome
 
-    partition_chromosome(
-        genetic_map_path=args.genetic_map,
-        n_individuals=args.n_individuals,
-        output_path=args.output,
-        window_size=args.window_size,
-        ne=args.ne,
-        cutoff=args.cutoff,
-    )
+    try:
+        partition_chromosome(
+            genetic_map_path=args.genetic_map,
+            n_individuals=args.n_individuals,
+            output_path=args.output,
+            window_size=args.window_size,
+            ne=args.ne,
+            cutoff=args.cutoff,
+            allow_nonmonotonic_map=args.allow_nonmonotonic_map,
+        )
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
     return 0

@@ -89,7 +89,18 @@ def test_plan_change_is_a_miss(tmp_path: Path) -> None:
         center_lower_inclusive=True,
         checkpoint="p0",
     )
+    other_spans = _DiagVectorPartitionPlan(
+        p_index=0,
+        start=100,
+        end=300,
+        next_start=250,
+        center_lower_bound=100,
+        center_lower_inclusive=True,
+        checkpoint="p0",
+        owner_spans=((100, 300, 100, True, 275),),
+    )
     assert _load(partition, plan=other_neighbor) is None
+    assert _load(partition, plan=other_spans) is None
     assert _load(partition, snp_last=500) is None
     assert _load(partition, snp_first=120) is None
     assert _load(partition) is not None

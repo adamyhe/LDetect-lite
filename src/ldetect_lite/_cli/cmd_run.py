@@ -8,6 +8,7 @@ import shutil
 import sys
 from collections.abc import Mapping
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from contextlib import ExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -105,11 +106,12 @@ def register(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[ty
     )
     p.add_argument(
         "--covariance-compression",
-        choices=("lzf", "zstd"),
+        choices=("lzf", "zstd", "lz4"),
         default="zstd",
         help=(
             "HDF5 compression codec for covariance partitions. 'zstd' is "
-            "smaller and faster to read/write than 'lzf' at equal precision "
+            "smaller and faster to read/write than 'lzf' at equal precision; "
+            "'lz4' trades ~10%% larger caches for faster decompression "
             "(default: zstd)."
         ),
     )
@@ -300,6 +302,16 @@ def register(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[ty
             "--generate-ld-neighborhood-plot (default: 500000)."
         ),
     )
+    p.add_argument(
+        "--allow-nonmonotonic-map",
+        action="store_true",
+        help=(
+            "Allow non-monotonic genetic maps and exponential LD-decay "
+            "overflows (for reproducing legacy runs on buggy maps such as "
+            "MacDonald et al. 2022 published pyrho maps). By default, "
+            "decreasing genetic positions raise an error."
+        ),
+    )
     p.set_defaults(func=_run)
 
 
@@ -318,6 +330,8 @@ def _calc_partition(
     ld_kernel: str,
     vector_plan: _DiagVectorPartitionPlan | None = None,
     snp_last: int | None = None,
+    owned_lo_bounds: tuple[int, int, bool] | None = None,
+    allow_nonmonotonic_map: bool = False,
 ) -> _DiagVectorPartitionResult | None:
     """
     Wraps an indexed region fetch > calc_covariance so we can run as a
@@ -337,16 +351,24 @@ def _calc_partition(
     from ldetect_lite.shrinkage import calc_covariance
 
     region = f"{chrom}:{start}-{end}"
+    owned_lo_min: int | None = None
+    owned_lo_max: int | None = None
+    owned_lo_min_inclusive = True
+    if owned_lo_bounds is not None:
+        owned_lo_min, owned_lo_max, owned_lo_min_inclusive = owned_lo_bounds
     sidecar: CovarianceSidecarAccumulator | None = None
     if vector_plan is not None:
         sidecar = CovarianceSidecarAccumulator()
         if snp_last is not None:
             sidecar.configure_streaming(
+                start=vector_plan.start,
                 end=vector_plan.end,
                 next_start=vector_plan.next_start,
                 snp_last=snp_last,
                 center_lower_bound=vector_plan.center_lower_bound,
                 center_lower_inclusive=vector_plan.center_lower_inclusive,
+                owned_only=owned_lo_bounds is not None,
+                owner_spans=vector_plan.owner_spans,
                 checkpoint=vector_plan.checkpoint,
             )
     calc_covariance(
@@ -361,6 +383,10 @@ def _calc_partition(
         compression=compression,
         ld_kernel=ld_kernel,
         sidecar=sidecar,
+        owned_lo_min=owned_lo_min,
+        owned_lo_max=owned_lo_max,
+        owned_lo_min_inclusive=owned_lo_min_inclusive,
+        allow_nonmonotonic_map=allow_nonmonotonic_map,
     )
     log_memory_checkpoint(f"covariance_partition_end start={start} end={end}")
 
@@ -398,6 +424,7 @@ def _collect_vector_fragments(
     snp_first: int,
     snp_last: int,
     workers: int,
+    executor: ProcessPoolExecutor | None = None,
 ) -> tuple[dict[tuple[int, int], _DiagVectorPartitionResult], dict[str, int]]:
     """Gather one vector fragment per partition for the fused Step 3 merge.
 
@@ -463,14 +490,20 @@ def _collect_vector_fragments(
                 plan.center_lower_bound,
                 plan.center_lower_inclusive,
                 plan.checkpoint,
+                plan.owner_spans,
             )
             for plan in (plans_by_bounds[bounds] for bounds in missing)
         ]
         if workers > 1 and len(missing) > 1:
-            with ProcessPoolExecutor(max_workers=workers) as pool:
+            if executor is not None:
                 results = list(
-                    pool.map(_compute_diag_vector_partition_hdf5_worker, task_args)
+                    executor.map(_compute_diag_vector_partition_hdf5_worker, task_args)
                 )
+            else:
+                with ProcessPoolExecutor(max_workers=workers) as pool:
+                    results = list(
+                        pool.map(_compute_diag_vector_partition_hdf5_worker, task_args)
+                    )
         else:
             results = [_compute_diag_vector_partition_hdf5_worker(a) for a in task_args]
         for bounds, result in zip(missing, results, strict=True):
@@ -527,12 +560,17 @@ def _run(args: argparse.Namespace) -> int:
     partitions_path = output_dir / f"{chrom}_partitions.txt"
     log_msg("Step 1: Partitioning chromosome")
     log_memory_checkpoint("step1_start")
-    partition_chromosome(
-        genetic_map_path=args.genetic_map,
-        n_individuals=_count_individuals(args.individuals),
-        output_path=partitions_path,
-        ne=args.ne,
-    )
+    try:
+        partition_chromosome(
+            genetic_map_path=args.genetic_map,
+            n_individuals=_count_individuals(args.individuals),
+            output_path=partitions_path,
+            ne=args.ne,
+            allow_nonmonotonic_map=args.allow_nonmonotonic_map,
+        )
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
     log_memory_checkpoint("step1_end")
 
     # ------------------------------------------------------------------ #
@@ -607,174 +645,234 @@ def _run(args: argparse.Namespace) -> int:
                 f"({len(plans)} != {len(partitions)}); falling back to Step 3"
             )
 
-    with ProcessPoolExecutor(max_workers=args.workers) as pool:
-        futures = {
-            pool.submit(
-                _calc_partition,
-                start,
-                end,
-                chrom,
-                args.reference_panel,
-                args.genetic_map,
-                args.individuals,
-                store.partition_path(chrom, start, end),
-                args.ne,
-                args.cov_cutoff,
-                compact_output,
-                args.covariance_compression,
-                args.ld_kernel,
-                vector_plans_by_bounds.get((start, end)),
-                snp_last if vector_plans_by_bounds else None,
-            ): (start, end)
-            for start, end in pending
-        }
+    owned_bounds_by_partition: dict[tuple[int, int], tuple[int, int, bool]] = {}
+    if compact_output and args.matrix_backend == "array":
+        from ldetect_lite._util.covariance_array import _owned_bounds
+
+        for p_index, bounds in enumerate(partitions):
+            owned_bounds_by_partition[bounds] = _owned_bounds(
+                partitions, p_index, snp_first, snp_last
+            )
+
+    pool_workers = max(
+        args.workers if pending else 1,
+        matrix_workers,
+        local_search_workers,
+        metric_workers,
+        args.workers if args.generate_ld_neighborhood_plot else 1,
+    )
+    with ExitStack() as stack:
+        shared_pool: ProcessPoolExecutor | None = (
+            stack.enter_context(ProcessPoolExecutor(max_workers=pool_workers))
+            if pool_workers > 1
+            else None
+        )
+
         vector_fragments: dict[tuple[int, int], _DiagVectorPartitionResult] = {}
-        for fut in as_completed(futures):
-            start, end = futures[fut]
-            try:
-                result = fut.result()
-            except (RuntimeError, ValueError) as e:
-                print(f"Error: {e}", file=sys.stderr)
-                return 1
-            if result is not None:
-                vector_fragments[(start, end)] = result
-            log_msg(f"  Partition {start}-{end} done")
-    log_memory_checkpoint("step2_end")
+        if pending:
+            if args.workers > 1 and shared_pool is not None and len(pending) > 1:
+                futures = {
+                    shared_pool.submit(
+                        _calc_partition,
+                        start,
+                        end,
+                        chrom,
+                        args.reference_panel,
+                        args.genetic_map,
+                        args.individuals,
+                        store.partition_path(chrom, start, end),
+                        args.ne,
+                        args.cov_cutoff,
+                        compact_output,
+                        args.covariance_compression,
+                        args.ld_kernel,
+                        vector_plans_by_bounds.get((start, end)),
+                        snp_last if vector_plans_by_bounds else None,
+                        owned_bounds_by_partition.get((start, end)),
+                        args.allow_nonmonotonic_map,
+                    ): (start, end)
+                    for start, end in pending
+                }
+                for fut in as_completed(futures):
+                    start, end = futures[fut]
+                    try:
+                        result = fut.result()
+                    except (RuntimeError, ValueError) as e:
+                        print(f"Error: {e}", file=sys.stderr)
+                        return 1
+                    if result is not None:
+                        vector_fragments[(start, end)] = result
+                    log_msg(f"  Partition {start}-{end} done")
+            else:
+                for start, end in pending:
+                    try:
+                        result = _calc_partition(
+                            start,
+                            end,
+                            chrom,
+                            args.reference_panel,
+                            args.genetic_map,
+                            args.individuals,
+                            store.partition_path(chrom, start, end),
+                            args.ne,
+                            args.cov_cutoff,
+                            compact_output,
+                            args.covariance_compression,
+                            args.ld_kernel,
+                            vector_plans_by_bounds.get((start, end)),
+                            snp_last if vector_plans_by_bounds else None,
+                            owned_bounds_by_partition.get((start, end)),
+                            args.allow_nonmonotonic_map,
+                        )
+                    except (RuntimeError, ValueError) as e:
+                        print(f"Error: {e}", file=sys.stderr)
+                        return 1
+                    if result is not None:
+                        vector_fragments[(start, end)] = result
+                    log_msg(f"  Partition {start}-{end} done")
+        log_memory_checkpoint("step2_end")
 
-    # ------------------------------------------------------------------ #
-    # Step 3: Matrix → vector                                             #
-    # ------------------------------------------------------------------ #
-    vector_path = output_dir / f"vector-{chrom}.txt.gz"
-    if vector_plans_by_bounds:
-        log_memory_checkpoint("step3_start")
-        fragments, counts = _collect_vector_fragments(
-            chrom=chrom,
-            store=store,
-            partitions=partitions,
-            plans_by_bounds=vector_plans_by_bounds,
-            fresh=vector_fragments,
-            snp_first=snp_first,
-            snp_last=snp_last,
-            workers=matrix_workers,
-        )
-        log_msg(
-            "Step 3: Writing vector from fused fragments "
-            f"(fresh={counts['fresh']}, saved={counts['saved']}, "
-            f"recomputed={counts['recomputed']})"
-        )
-        from ldetect_lite._util.vector_array import _merge_diag_vector_partition_result
-
-        vector_path.unlink(missing_ok=True)
-        pending_sums: dict[int, float] = {}
-        parent_profile: dict[str, float | int] = {
-            "merge_seconds": 0.0,
-            "flush_seconds": 0.0,
-            "worker_wait_seconds": 0.0,
-            "partitions": 0,
-        }
-        current_locus = snp_first
-        for start, end in partitions:
-            current_locus = _merge_diag_vector_partition_result(
-                result=fragments[(start, end)],
+        # ------------------------------------------------------------------ #
+        # Step 3: Matrix → vector                                             #
+        # ------------------------------------------------------------------ #
+        vector_path = output_dir / f"vector-{chrom}.txt.gz"
+        if vector_plans_by_bounds:
+            log_memory_checkpoint("step3_start")
+            fragments, counts = _collect_vector_fragments(
+                chrom=chrom,
+                store=store,
+                partitions=partitions,
+                plans_by_bounds=vector_plans_by_bounds,
+                fresh=vector_fragments,
                 snp_first=snp_first,
                 snp_last=snp_last,
-                current_locus=current_locus,
-                pending_sums=pending_sums,
-                out_path=vector_path,
-                parent_profile=parent_profile,
+                workers=matrix_workers,
+                executor=shared_pool if matrix_workers > 1 else None,
             )
-        log_memory_checkpoint("step3_end")
-    else:
-        if args.fused_vector and compact_output:
             log_msg(
-                "  --fused-vector not used (requires --matrix-backend array "
-                "and a matching partition plan); running Step 3"
+                "Step 3: Writing vector from fused fragments "
+                f"(fresh={counts['fresh']}, saved={counts['saved']}, "
+                f"recomputed={counts['recomputed']})"
             )
+            from ldetect_lite._util.vector_array import (
+                _merge_diag_vector_partition_result,
+            )
+
+            vector_path.unlink(missing_ok=True)
+            pending_sums: dict[int, float] = {}
+            parent_profile: dict[str, float | int] = {
+                "merge_seconds": 0.0,
+                "flush_seconds": 0.0,
+                "worker_wait_seconds": 0.0,
+                "partitions": 0,
+            }
+            current_locus = snp_first
+            for start, end in partitions:
+                current_locus = _merge_diag_vector_partition_result(
+                    result=fragments[(start, end)],
+                    snp_first=snp_first,
+                    snp_last=snp_last,
+                    current_locus=current_locus,
+                    pending_sums=pending_sums,
+                    out_path=vector_path,
+                    parent_profile=parent_profile,
+                )
+            log_memory_checkpoint("step3_end")
+        else:
+            if args.fused_vector and compact_output:
+                log_msg(
+                    "  --fused-vector not used (requires --matrix-backend array "
+                    "and a matching partition plan); running Step 3"
+                )
+            log_msg(
+                "Step 3: Converting matrix to vector "
+                f"(backend={args.matrix_backend}, workers={matrix_workers})"
+            )
+            log_memory_checkpoint("step3_start")
+            analysis = MatrixAnalysis(name=chrom, store=store)
+            analysis.calc_diag_lean(
+                vector_path,
+                matrix_workers=matrix_workers,
+                backend=args.matrix_backend,
+            )
+            log_memory_checkpoint("step3_end")
+
+        # ------------------------------------------------------------------ #
+        # Step 4: Find minima                                                 #
+        # ------------------------------------------------------------------ #
+        breakpoints_path = output_dir / f"breakpoints-{chrom}.json"
         log_msg(
-            "Step 3: Converting matrix to vector "
-            f"(backend={args.matrix_backend}, workers={matrix_workers})"
+            "Step 4: Finding breakpoints "
+            f"(local_search_workers={local_search_workers}, "
+            f"metric_workers={metric_workers})"
         )
-        log_memory_checkpoint("step3_start")
-        analysis = MatrixAnalysis(name=chrom, store=store)
-        analysis.calc_diag_lean(
-            vector_path,
-            matrix_workers=matrix_workers,
-            backend=args.matrix_backend,
-        )
-        log_memory_checkpoint("step3_end")
-
-    # ------------------------------------------------------------------ #
-    # Step 4: Find minima                                                 #
-    # ------------------------------------------------------------------ #
-    breakpoints_path = output_dir / f"breakpoints-{chrom}.json"
-    log_msg(
-        "Step 4: Finding breakpoints "
-        f"(local_search_workers={local_search_workers}, "
-        f"metric_workers={metric_workers})"
-    )
-    log_memory_checkpoint("step4_start")
-    find_breakpoints(
-        input_path=vector_path,
-        chr_name=chrom,
-        store=store,
-        n_snps_bw_bpoints=args.n_snps_bw_bpoints,
-        output_path=breakpoints_path,
-        workers=local_search_workers,
-        metric_workers=metric_workers,
-        use_decimal=args.high_precision,
-        n_bpoints=args.n_bpoints,
-        subsets=_breakpoint_subsets_for_run(args.subset, args.all_breakpoint_subsets),
-        filter_window=args.filter_window,
-        filter_workers=args.filter_workers,
-    )
-    log_memory_checkpoint("step4_end")
-
-    # ------------------------------------------------------------------ #
-    # Step 5: Extract breakpoints to BED                                  #
-    # ------------------------------------------------------------------ #
-    bed_path = output_dir / f"{chrom}-ld-blocks.bed"
-    log_msg(f"Step 5: Extracting {args.subset} breakpoints to {bed_path}")
-    log_memory_checkpoint("step5_start")
-    data = json.loads(breakpoints_path.read_text())
-    if args.subset not in data:
-        computed = ", ".join(data.get("computed_subsets", [])) or "(none)"
-        print(
-            f"Error: requested subset {args.subset!r} was not computed. "
-            f"Computed subset(s): {computed}",
-            file=sys.stderr,
-        )
-        return 1
-    loci: list[int] = data[args.subset]["loci"]
-
-    write_bed(
-        name=chrom,
-        loci=loci,
-        snp_first=snp_first,
-        snp_last=snp_last,
-        output=bed_path,
-    )
-
-    if args.generate_ld_neighborhood_plot:
-        from ldetect_lite.ld_neighborhood import (
-            chromosome_separation_samples,
-            write_separation_boxplot,
-        )
-
-        log_msg("Generating LD-neighborhood separation plot")
-        neighborhood_path = output_dir / f"{chrom}-ld-neighborhood.svg"
-        samples = chromosome_separation_samples(
-            boundaries=loci,
+        log_memory_checkpoint("step4_start")
+        find_breakpoints(
+            input_path=vector_path,
+            chr_name=chrom,
             store=store,
+            n_snps_bw_bpoints=args.n_snps_bw_bpoints,
+            output_path=breakpoints_path,
+            workers=local_search_workers,
+            metric_workers=metric_workers,
+            use_decimal=args.high_precision,
+            n_bpoints=args.n_bpoints,
+            subsets=_breakpoint_subsets_for_run(
+                args.subset, args.all_breakpoint_subsets
+            ),
+            filter_window=args.filter_window,
+            filter_workers=args.filter_workers,
+            executor=shared_pool,
+        )
+        log_memory_checkpoint("step4_end")
+
+        # ------------------------------------------------------------------ #
+        # Step 5: Extract breakpoints to BED                                  #
+        # ------------------------------------------------------------------ #
+        bed_path = output_dir / f"{chrom}-ld-blocks.bed"
+        log_msg(f"Step 5: Extracting {args.subset} breakpoints to {bed_path}")
+        log_memory_checkpoint("step5_start")
+        data = json.loads(breakpoints_path.read_text())
+        if args.subset not in data:
+            computed = ", ".join(data.get("computed_subsets", [])) or "(none)"
+            print(
+                f"Error: requested subset {args.subset!r} was not computed. "
+                f"Computed subset(s): {computed}",
+                file=sys.stderr,
+            )
+            return 1
+        loci: list[int] = data[args.subset]["loci"]
+
+        write_bed(
             name=chrom,
-            window_bp=args.ld_neighborhood_window_bp,
-            workers=args.workers,
+            loci=loci,
+            snp_first=snp_first,
+            snp_last=snp_last,
+            output=bed_path,
         )
-        write_separation_boxplot(
-            neighborhood_path,
-            samples,
-            title=f"{chrom}: LD neighborhood separation",
-        )
-        log_msg(f"LD-neighborhood plot: {neighborhood_path}")
+
+        if args.generate_ld_neighborhood_plot:
+            from ldetect_lite.ld_neighborhood import (
+                chromosome_separation_samples,
+                write_separation_boxplot,
+            )
+
+            log_msg("Generating LD-neighborhood separation plot")
+            neighborhood_path = output_dir / f"{chrom}-ld-neighborhood.svg"
+            samples = chromosome_separation_samples(
+                boundaries=loci,
+                store=store,
+                name=chrom,
+                window_bp=args.ld_neighborhood_window_bp,
+                workers=args.workers,
+                executor=shared_pool if args.workers > 1 else None,
+            )
+            write_separation_boxplot(
+                neighborhood_path,
+                samples,
+                title=f"{chrom}: LD neighborhood separation",
+            )
+            log_msg(f"LD-neighborhood plot: {neighborhood_path}")
 
     if args.delete_covariance_cache:
         log_msg(f"Deleting covariance cache: {cov_dir}")

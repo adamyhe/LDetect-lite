@@ -1,15 +1,28 @@
 # ldetect_original reproduction — findings
 
-**Findings summary (last updated 2026-08-05).** Distilled for human review — e.g. writing up the paper. Full investigation detail, diagnostic scripts, and dated process notes: `notes/logs/ldetect-original-main-pipeline-audit.md`.
+**Findings summary (last updated 2026-12-18, v0.6.0).** Distilled for human review — e.g. writing up the paper. Full investigation detail, diagnostic scripts, and dated process notes: `notes/logs/ldetect-original-main-pipeline-audit.md` and `notes/logs/v0.6.0-replication-2026-12.md`.
 
-## Status: regression (2026-07-13 to 2026-07-28) found and fixed; pre-existing EUR/AFR residuals still parked
+## Status: full genome-wide v0.6.0 reverification complete (2026-12-18); pre-existing EUR chr8–12 / AFR chr22 residuals unchanged
 
-The 2026-07-03 baseline below (ASN exact genome-wide; AFR exact except chr22; EUR exact except chr8-12) held until two later commits introduced a real regression, since fixed:
+Full genome-wide reverification across all 66 runs (EUR, AFR, ASN × chr1–22, `filter_window=symmetric`, `ld_kernel=bitpacked`, v2 owned-only HDF5 CSR `zstd` level 1, `workers=4`) ran on BioHPC Slurm (`cbsubscb16`, EPYC 7763, job `4219893`, commit `d9a7ed1`; raw per-chromosome tables in `notes/logs/v0.6.0-replication-2026-12.md`). Every published-BED concordance metric matches the 2026-07-03 baseline to 4 decimal places, and all 22 EUR chromosomes are byte-identical in `*-ld-blocks.bed`, `found_width`, and `fourier`/`fourier_ls` loci to saved v0.5.3 outputs:
+
+| Population | Blocks (`ours`/`ref`, `Δ`) | Exact chroms | Mean recall | Mean precision | Mean Jaccard | Mean bp-Jaccard | Mean block size | Median LD `across/within` (±500 kb) | Sum wall (`workers=4`) / CPU | Peak RSS | HDF5 v2 cache |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **ASN** | 1,445 / 1,445 (`0`) | **22/22** | **1.0000** | **1.0000** | **1.0000** | **1.0000** | 1,935.0 kb | `4.77e-05` | 31.6 m / 1.34 h | 1,141.6 MiB (`chr2`) | 77.15 GB |
+| **AFR** | 2,584 / 2,581 (`+3`) | **16/22** (+4 1-bp-shift `0.0 kb` med) | **0.9894** | **0.9908** | **0.9829** | **0.9992** | 1,082.1 kb | `5.53e-05` | 87.7 m / 3.18 h | 1,139.8 MiB (`chr2`) | 198.10 GB |
+| **EUR** | 1,703 / 1,703 (`0`) | **17/22** (chr8–12 residual) | **0.8576** | **0.8576** | **0.8253** | **1.0000** | 1,641.8 kb | `7.02e-05` | 73.4 m / 2.50 h | 1,165.7 MiB (`chr2`) | 148.84 GB |
+| **Total (66)** | **5,732 / 5,729** (`+3`) | **55/66** | — | — | — | — | — | — | **192.7 m / 7.02 h** | **1,165.7 MiB** | **424.08 GB** (−51.6% vs v1 876.43 GB) |
+
+- End-to-end Snakemake `rule all` (including downloads, GT-only BCF filtering, 66 `ldetect run` jobs with `--generate-ld-neighborhood-plot`, and all comparison plots) finished in **60.03 min** on 36 cores (`cbsubscb16`, 9 concurrent 4-worker jobs).
+- On the 12-run Step A sentinel A/B (`chr 6, 19, 21, 22` × `EUR, AFR, ASN` on `cbsubscb17`, `workers=4`), v0.6.0 ran **4.13× faster wall** (`2,965.8 s → 718.9 s`), **4.49× less CPU** (`9,096.1 s → 2,027.2 s`), and cut peak RSS by **−77.7%** (`4,059 → 907 MiB` on `EUR chr6`), with 12/12 byte-identical BEDs.
+- All 66 `ldetect_original` vectors also passed the `oaconvolve` vs direct `_convolve1d_reflect` audit with **0 / 66** mismatches.
+
+### Historical regression (2026-07-13 to 2026-07-28, fixed)
+
+The 2026-07-03 baseline (ASN exact genome-wide; AFR exact except chr22; EUR exact except chr8-12) was temporarily regressed by two commits, both fixed before v0.6.0:
 
 - `2fa1705` ("Make bitpacked covariance default and add benchmark figures") hoisted `1/n_total` and `(4·ne)/(2·n_ind)` as loop-invariant constants in the shrinkage kernel, replacing per-pair division and the original multiply-multiply-divide exponent order with multiply-by-reciprocal and divide-then-multiply — algebraically equivalent, not bit-identical, causing 1-3 ULP noise on ~40-65% of covariance pairs. Fixed in `a943e28` (reverted to the original per-pair expression order; see `tests/test_shrinkage.py::test_shrink_ld_values_matches_naive_per_pair_formula_bit_exactly`).
-- `793928e` ("MacDonald2022 reproduction diagnostics and parity fixes") changed `apply_filter`'s default window from the always-implicit `np.hanning` to `scipy-periodic` (`scipy.signal.get_window(..., fftbins=True)`), needed for MacDonald2022's reproduction. `examples/ldetect_original`'s Snakefile silently inherited this new default instead of pinning its own, which broke `ldetect_original` reproduction specifically — see "The `symmetric`-vs-`scipy-periodic` regression" below for why. Fixed by pinning `filter_window=symmetric` as `ldetect_original`'s own Snakefile default.
-
-Both fixes were needed together; either alone left ASN chr19/21/22 well below 1.0 recall against the published `fourier_ls` reference. With both applied, ASN chr19/21/22 reproduce exactly again (recall/precision/jaccard = 1.0). Full genome-wide ASN/EUR/AFR reverification against the 2026-07-03 baseline is still pending, but there is no reason to expect the pre-existing EUR chr8-12/AFR chr22 residuals (below) to have changed, since those were already present before `scipy-periodic` existed as an option at all.
+- `793928e` ("MacDonald2022 reproduction diagnostics and parity fixes") changed `apply_filter`'s default window from the always-implicit `np.hanning` to `scipy-periodic` (`scipy.signal.get_window(..., fftbins=True)`), needed for MacDonald2022's reproduction. `examples/ldetect_original`'s Snakefile silently inherited this new default instead of pinning its own, which broke `ldetect_original` reproduction specifically — see "The `symmetric`-vs-`scipy-periodic` regression" below for why. Fixed by pinning `filter_window=symmetric` as `ldetect_original`'s own Snakefile default (and later flipping the CLI default back to `symmetric`).
 
 ## The `symmetric`-vs-`scipy-periodic` regression: full root cause
 
@@ -92,7 +105,7 @@ Caveat: this precision/legacy-downstream check only covers EUR chr8-13, not AFR 
 
 Not currently planned, but in priority order:
 
-0. Re-run the full genome-wide EUR/AFR/ASN comparison now that both the `shrinkage.py` ULP fix (`a943e28`) and the `filter_window=symmetric` Snakefile pin are in place, to confirm the 2026-07-03 baseline below is fully restored (only ASN chr19/21/22 have been directly reverified so far, at 2026-07-28).
+- *(Done 2026-12-18 in v0.6.0)* Full genome-wide EUR/AFR/ASN reverification completed (`notes/logs/v0.6.0-replication-2026-12.md`), confirming the 2026-07-03 baseline is fully restored to 4 decimal places.
 1. Close the AFR chr22 gap in the precision/legacy-downstream evidence: run `--high-precision` for AFR chr22, and run `Snakefile.legacy_diagnostics` (already generalized to cover AFR chr21/chr22 alongside EUR) to check whether the same "implementations agree with each other, both disagree with the reference" pattern holds there too.
 2. The open question is upstream of covariance/local search: what input or preprocessing step produces a subtly different vector than whatever the original authors used, for exactly these chromosomes? Remaining concrete lead: EUR/AFR/ASN subpopulation-code provenance — EUR is proven byte-identical (379/379) against the original toy example's actual sample list, but no equivalent ground-truth AFR list exists to check the same way; AFR's provenance rests only on population counts matching across VCF releases (246 individuals), not a byte-for-byte proof.
 3. Absent new evidence (a new data source, an errata from the original authors), this is close to the practical limit of what's resolvable without the authors' internal processing logs.
