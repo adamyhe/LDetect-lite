@@ -610,13 +610,15 @@ A comprehensive optimization pass across Steps 2–5 on `main`:
 
 On the toy chr2 function benchmark (`benchmark_functions.py`, median of 5 repeats): `matrix_to_vector` 21.6 ms -> 10.6 ms (2.04x), `find_minima` 94.7 ms -> 57.1 ms (1.66x).
 
-**Genome-wide cluster replication** (BioHPC SLURM compute nodes, default `zstd` level 1):
+**Genome-wide cluster replication** (BioHPC SLURM compute nodes, default `zstd` level 1; full per-chromosome tables and Step A A/B details in `notes/logs/v0.6.0-replication-2026-12.md`):
 
 | Suite | Runs | Total v2 HDF5 cache | Sum wall / Sum CPU | Peak single-run RSS | Reproduction / Exactness |
 |---|---:|---:|---:|---:|---|
-| `ldetect_original` (AFR/ASN/EUR chr1–22) | 66 | **424.08 GB** (-51.6% vs v1 876.43 GB) | 11,561 s / 7.02 h | 1,165.7 MiB (`EUR chr2`) | All 66 match 2026-07-03 published-BED baseline to 4 dp; EUR 22/22 byte-identical vs v0.5.3 |
-| `MacDonald2022` (4 primary tracks chr1–22) | 88 | **273.58 GB** | 12,607 s / 12.12 h | 862.9 MiB (`pyrho_AFR chr2`) | `EUR` exact (1.000/0.999/1.000); all 6 sentinels match `4d4dde5` |
-| `oaconvolve` vs direct audit | 242 | — | — | — | **0 / 242** mismatches (66 `symmetric` + 176 `scipy-periodic`) |
+| Step A `ldetect_original` sentinel A/B (`4d4dde5` → `e58e3e9`, `workers=4`) | 12 | — | 2,966 s → **719 s** (**4.13×**) / 9,096 s → **2,027 s** (**4.49×**) | 4,059 → **907 MiB** (**−77.7%**, `EUR chr6`) | 12/12 exact widths, loci & byte-identical BEDs |
+| Step A `MacDonald2022` sentinel A/B (`4d4dde5` → `e58e3e9`/`d9a7ed1`, `uint8`, `workers=4`) | 6 | — | 513 s → **204 s** (**2.51×**) / 1,660 s → **604 s** (**2.75×**) | 1,568 → **444 MiB** (**−71.7%**) | 6/6 exact widths, all 4 subsets & byte-identical BEDs |
+| Step B `ldetect_original` (AFR/ASN/EUR chr1–22) | 66 | **424.08 GB** (−51.6% vs v1 876.43 GB) | 11,561 s / 7.02 h | 1,165.7 MiB (`EUR chr2`) | All 66 match 2026-07-03 published-BED baseline to 4 dp; EUR 22/22 byte-identical vs v0.5.3 |
+| Step D `MacDonald2022` (4 primary tracks chr1–22, `uint8`, all 4 subsets) | 88 | **273.58 GB** | 12,607 s / 12.12 h | 862.9 MiB (`pyrho_AFR chr2`) | `EUR` exact (1.000/0.999/1.000); all 3 `pyrho_*` tracks match or slightly improve vs Jul 2026 |
+| Step C `oaconvolve` vs direct audit | 242 | — | — | — | **0 / 242** mismatches (66 `symmetric` + 176 `scipy-periodic`) |
 
 **CLI:** added `--covariance-compression lz4` on `ldetect run` and `ldetect calc-covariance` (default remains `zstd`, now at level 1), and `--allow-nonmonotonic-map` on `ldetect run`, `ldetect partition-chromosome`, and `ldetect calc-covariance` (non-monotonic maps now fail fast by default).
 

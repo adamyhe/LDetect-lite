@@ -1,15 +1,32 @@
 # MacDonald2022 reproduction — findings
 
-**Findings summary (current as of 2026-07-28, after the non-monotonic-map fixes below).** Distilled for human review — e.g. writing up the paper. Full investigation detail, diagnostic scripts, and dated process notes: `notes/logs/macdonald2022-pyrho-handoff.md`, `notes/logs/macdonald2022-boundary-diagnostics.md`, and `notes/logs/macdonald2022-interpolation-port.md`.
+**Findings summary (current as of 2026-12-18, v0.6.0).** Distilled for human review — e.g. writing up the paper. Full investigation detail, diagnostic scripts, and dated process notes: `notes/logs/v0.6.0-replication-2026-12.md`, `notes/logs/macdonald2022-pyrho-handoff.md`, `notes/logs/macdonald2022-boundary-diagnostics.md`, and `notes/logs/macdonald2022-interpolation-port.md`.
 
 ## Status
 
 `examples/MacDonald2022` now has two distinct reproduction modes:
 
-1. **deCODE/EUR replication.** Running with MacDonald's published deCODE maps and the legacy-compatible `scipy-periodic` filter reproduces the published deCODE/EUR block set essentially exactly. The only remaining structural mismatch is a tiny leading chr7 edge block (`31439-31443`) emitted by the original/legacy BED extraction convention but absent from MacDonald's published BED. All substantive internal boundaries match. As of 2026-08-05, `scipy-periodic` is no longer `ldetect-lite`'s CLI default (`symmetric` is — see `notes/findings/ldetect-original-reproduction.md`), so this reproduction now requires passing `--filter-window scipy-periodic` explicitly; `examples/MacDonald2022`'s Snakefile already pins it via `config.get("filter_window", "scipy-periodic")` and is unaffected.
-2. **pyrho published-map replication.** Running with MacDonald's published pyrho interpolated maps gave high but not exact reproduction as of 2026-07-26. A real, previously-undiscovered bug affecting covariance windowing on these maps (they're genuinely, severely non-monotonic) was found and fixed 2026-07-28 (Bug 1 below); a second fix (Bug 2, `inf`-poisoning) followed the same day. `pyrho_EUR`/`pyrho_AFR`/`pyrho_EAS` were re-run against Bug 1 on real data with a real improvement; `pyrho_SAS` was also re-run but remains uniformly poor for an unrelated reason (its `Ne` fallback — see below).
+1. **deCODE/EUR replication.** Running with MacDonald's published deCODE maps and the legacy-compatible `scipy-periodic` filter reproduces the published deCODE/EUR block set essentially exactly. The only remaining structural mismatch is a tiny leading chr7 edge block (`31439-31443`) emitted by the original/legacy BED extraction convention but absent from MacDonald's published BED. All substantive internal boundaries match. As of 2026-08-05, `scipy-periodic` is no longer `ldetect-lite`'s CLI default (`symmetric` is — see `notes/findings/ldetect-original-reproduction.md`), so this reproduction requires passing `--filter-window scipy-periodic` explicitly; `examples/MacDonald2022`'s Snakefile already pins it.
+2. **pyrho published-map replication.** MacDonald's published pyrho interpolated maps are severely non-monotonic because MacDonald's `interpolate_pyhro.R` reused deCODE's interval-anchoring `cum_cm[i-1]` formula on HapMap-format cumulative pyrho rows (producing backward jumps up to −21.9 cM on chr9) and overwrote the final row's rate with `last_snp + 1`; raw pyrho maps (Zenodo `11437540`) are valid monotonic HapMap maps. As of **v0.6.0 (`9bec9c2`)**, `ldetect` raises `ValueError` (CLI exit code 1) by default on non-monotonic or non-finite genetic maps to prevent shrinkage exponent `exp(-4*Ne*df/(2*n))` overflows; reproducing MacDonald's buggy published pyrho tracks now requires explicitly passing `--allow-nonmonotonic-map` (wired in `examples/MacDonald2022/Snakefile` only for the `published` and `macdonald_style` pyrho tracks).
 
-Comparison summaries, post-Bug-2 rerun, all four populations (2026-07-28):
+### Genome-wide v0.6.0 replication summary (2026-12-18, 4 primary tracks, 88 runs)
+
+Re-run on BioHPC Slurm (`cbsubscb17`, EPYC 7702, job `4219888`, commit `d9a7ed1`, `ld_kernel=uint8`, `--all-breakpoint-subsets`, `n_snps_bw_bpoints=7000`, `filter_window=scipy-periodic`, `workers=4`; full per-chromosome tables in `notes/logs/v0.6.0-replication-2026-12.md`). Total end-to-end Snakemake wall time (including downloads, filtering, 88 runs, comparisons, and LD-neighborhood plots): **32.70 min** on 64 cores.
+
+| block set | `ours` / `ref` (`Δ`) | exact chroms | mean recall (Jul 2026) | mean Jaccard (Jul 2026) | mean bp-Jaccard (Jul 2026) | median LD `across/within` | sum wall / CPU (`workers=4`) | peak RSS | HDF5 v2 cache | worst chromosomes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `EUR` (deCODE) | 1,362 / 1,361 (`+1`) | 21/22 | **1.0000** (1.000) | **0.9994** (0.999) | **1.0000** (1.000) | `1.32e-05` | 47.5 m / 2.60 h | 823.7 MiB | 59.85 GB | chr7 (edge-block convention only) |
+| `pyrho_AFR` | 1,583 / 1,580 (`+3`) | 11/22 | **0.9797** (0.979) | **0.9657** (0.963) | **0.9943** (0.993) | `6.12e-05` | 58.4 m / 3.39 h | 862.9 MiB | 91.33 GB | chr13 (0.630) |
+| `pyrho_EAS` | 1,120 / 1,121 (`-1`) | 9/22 | **0.9305** (0.926) | **0.8902** (0.876) | **0.9892** (0.981) | `2.50e-05` | 50.5 m / 3.00 h | 815.7 MiB | 47.04 GB | chr4 (0.336), chr1 (0.427), chr19 (0.618) |
+| `pyrho_EUR` | 1,336 / 1,336 (`0`) | 11/22 | **0.9508** (0.947) | **0.9234** (0.913) | **0.9902** (0.981) | `5.20e-05` | 53.8 m / 3.13 h | 856.2 MiB | 75.36 GB | chr17 (0.396), chr19 (0.477) |
+| **Total (88 runs)** | — | **52/88** | — | — | — | — | **210.1 m / 12.12 h** | **862.9 MiB** | **273.58 GB** | — |
+
+- **Why all three `pyrho_*` tracks improved slightly vs 2026-07-28:** A 3-way A/B diagnostic (`4d4dde5` vs `e58e3e9` vs `d9a7ed1`, job `4219930`) isolated two mechanisms specific to non-monotonic `pyrho` spikes in `LocalSearch`: (1) `d9a7ed1`'s `np.isfinite(sums)` / `sums >= 0.0` cancellation guard fixed pre-existing `NaN`/negative-cancellation errors in `4d4dde5` (e.g. `pyrho_EAS chr9` Jaccard `0.8889 → 0.9245`, bp-Jaccard `0.9448 → 0.9883`); and (2) `4d4dde5 → e58e3e9`'s sequential float64 accumulation order shifted single near-tied local-search boundaries (`pyrho_AFR chr9` `0.9444 → 0.9718`; `pyrho_EUR chr17` `0.4151 → 0.3962`). Monotonic maps (`EUR` deCODE and all `ldetect_original` tracks) are completely unaffected.
+- **Step C `oaconvolve` vs direct audit:** **0 / 176** mismatches across all 88 `MacDonald2022` vectors checked at both `n_snps_bw=7000` and `10000` (with `_is_oaconvolve_safe` routing non-monotonic spike vectors cleanly to direct convolution).
+- **Step A sentinel A/B (6 runs on `cbsubscb17`, `workers=4`):** **2.51× faster wall** (`513.4 s → 204.3 s`), **2.75× less CPU** (`1,659.7 s → 604.1 s`), **−71.7% peak RSS** (`1,568 → 444 MiB`), with 6/6 exact widths, all 4 subsets, and byte-identical BEDs vs `4d4dde5`.
+- Note: `pyrho_SAS` was not re-run in v0.6.0 because its unresolved `Ne` fallback (below) remains unchanged since 2026-07-28.
+
+Historical comparison summaries, post-Bug-2 rerun, all four populations (2026-07-28):
 
 | block set | ours | ref | delta | mean recall | mean Jaccard | mean bp-Jaccard | worst chromosomes |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
