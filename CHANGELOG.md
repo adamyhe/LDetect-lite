@@ -7,7 +7,7 @@ details and measurements for each optimization are in
 
 ## [Unreleased]
 
-## [0.6.0] - 2026-12-16
+## [0.6.0] - 2026-12-18
 
 ### Performance
 - HDF5 covariance v2 CSR format & I/O (`io/covariance_hdf5.py`,
@@ -122,6 +122,8 @@ details and measurements for each optimization are in
   process.
 
 ### Changed
+- Dropped Python 3.10 support (`requires-python = ">=3.11"`; tested on Python
+  3.11–3.14).
 - Non-monotonic and non-finite genetic maps now raise `ValueError` (exit code 1
   in the CLI) by default in `partition-chromosome`, `calc-covariance`, and
   `run`. Negative genetic distances cause the Wen/Stephens shrinkage exponent
