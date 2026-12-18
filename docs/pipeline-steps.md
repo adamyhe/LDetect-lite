@@ -29,6 +29,7 @@ Arguments:
 - `--window-size N` — target SNPs per window (default: 5000)
 - `--ne FLOAT` — effective population size (default: 11418.0)
 - `--cutoff FLOAT` — recombination fraction threshold for placing window boundaries (default: 1.5e-8)
+- `--allow-nonmonotonic-map` — opt in to legacy handling for non-monotonic genetic maps (decreasing genetic positions raise an error by default)
 
 ---
 
@@ -60,8 +61,9 @@ Arguments:
 - `--individuals PATH` — plain-text file with one individual ID per line; only these samples are extracted from the VCF
 - `--ne FLOAT` — effective population size for the shrinkage estimator (default: 11418.0)
 - `--cutoff FLOAT` — pairs with absolute shrinkage LD below this are excluded from the output (default: 1e-7)
-- `--covariance-compression {lzf,zstd}` — HDF5 compression codec for the output partition (default: `zstd`). `zstd` is smaller and faster to read/write than `lzf` at equal precision — see `docs/optimizations.md`.
+- `--covariance-compression {lzf,zstd,lz4}` — HDF5 compression codec for the output partition (default: `zstd`). `zstd` is smaller and faster to read/write than `lzf` at equal precision; `lz4` trades slightly larger files for faster decompression on temporary caches — see `docs/optimizations.md`.
 - `--ld-kernel {bitpacked,uint8}` — pair-count backend for covariance output (default: `bitpacked`). Use `uint8` for full-schema/debug output or reference-backend comparisons.
+- `--allow-nonmonotonic-map` — opt in to legacy handling for non-monotonic genetic maps (decreasing genetic positions raise an error by default to prevent shrinkage LD exponent overflows)
 
 ---
 

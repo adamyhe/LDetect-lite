@@ -302,6 +302,16 @@ def register(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[ty
             "--generate-ld-neighborhood-plot (default: 500000)."
         ),
     )
+    p.add_argument(
+        "--allow-nonmonotonic-map",
+        action="store_true",
+        help=(
+            "Allow non-monotonic genetic maps and exponential LD-decay "
+            "overflows (for reproducing legacy runs on buggy maps such as "
+            "MacDonald et al. 2022 published pyrho maps). By default, "
+            "decreasing genetic positions raise an error."
+        ),
+    )
     p.set_defaults(func=_run)
 
 
@@ -321,6 +331,7 @@ def _calc_partition(
     vector_plan: _DiagVectorPartitionPlan | None = None,
     snp_last: int | None = None,
     owned_lo_bounds: tuple[int, int, bool] | None = None,
+    allow_nonmonotonic_map: bool = False,
 ) -> _DiagVectorPartitionResult | None:
     """
     Wraps an indexed region fetch > calc_covariance so we can run as a
@@ -375,6 +386,7 @@ def _calc_partition(
         owned_lo_min=owned_lo_min,
         owned_lo_max=owned_lo_max,
         owned_lo_min_inclusive=owned_lo_min_inclusive,
+        allow_nonmonotonic_map=allow_nonmonotonic_map,
     )
     log_memory_checkpoint(f"covariance_partition_end start={start} end={end}")
 
@@ -548,12 +560,17 @@ def _run(args: argparse.Namespace) -> int:
     partitions_path = output_dir / f"{chrom}_partitions.txt"
     log_msg("Step 1: Partitioning chromosome")
     log_memory_checkpoint("step1_start")
-    partition_chromosome(
-        genetic_map_path=args.genetic_map,
-        n_individuals=_count_individuals(args.individuals),
-        output_path=partitions_path,
-        ne=args.ne,
-    )
+    try:
+        partition_chromosome(
+            genetic_map_path=args.genetic_map,
+            n_individuals=_count_individuals(args.individuals),
+            output_path=partitions_path,
+            ne=args.ne,
+            allow_nonmonotonic_map=args.allow_nonmonotonic_map,
+        )
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
     log_memory_checkpoint("step1_end")
 
     # ------------------------------------------------------------------ #
@@ -672,6 +689,7 @@ def _run(args: argparse.Namespace) -> int:
                         vector_plans_by_bounds.get((start, end)),
                         snp_last if vector_plans_by_bounds else None,
                         owned_bounds_by_partition.get((start, end)),
+                        args.allow_nonmonotonic_map,
                     ): (start, end)
                     for start, end in pending
                 }
@@ -704,6 +722,7 @@ def _run(args: argparse.Namespace) -> int:
                             vector_plans_by_bounds.get((start, end)),
                             snp_last if vector_plans_by_bounds else None,
                             owned_bounds_by_partition.get((start, end)),
+                            args.allow_nonmonotonic_map,
                         )
                     except (RuntimeError, ValueError) as e:
                         print(f"Error: {e}", file=sys.stderr)

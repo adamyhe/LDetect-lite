@@ -1165,11 +1165,12 @@ def test_partition_chromosome_clamps_uncut_window_to_last_snp(
 
 def test_partition_chromosome_survives_backward_jump_past_chunk_boundary(
     tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A negative genetic distance inside the extension search must not
-    reach ``math.exp()`` -- large enough to overflow it (this is plain
-    Python, so it would raise ``OverflowError`` and crash, unlike the
-    numba-compiled covariance kernel which would silently return ``inf``).
+    """Non-monotonic genetic maps must raise ``ValueError`` by default, and
+    only proceed (with a stderr warning and without crashing in ``math.exp``)
+    when ``allow_nonmonotonic_map=True`` is explicitly requested.
+
     Mirrors a real ~13 cM backward jump measured on MacDonald et al.'s
     published GWD chr9 pyrho map -- see
     notes/findings/macdonald2022-reproduction.md.
@@ -1186,6 +1187,20 @@ def test_partition_chromosome_survives_backward_jump_past_chunk_boundary(
             f.write(f"rs{pos} {pos} {gpos_map[pos]}\n")
 
     output_path = tmp_path / "partitions.txt"
+    with pytest.raises(
+        ValueError, match="not monotonically non-decreasing"
+    ) as exc_info:
+        partition_chromosome(
+            genetic_map_path=map_path,
+            n_individuals=513,
+            output_path=output_path,
+            window_size=5,
+            ne=17469.0,
+            cutoff=1.5e-8,
+        )
+    assert "--allow-nonmonotonic-map" in str(exc_info.value)
+    assert not output_path.exists()
+
     partition_chromosome(
         genetic_map_path=map_path,
         n_individuals=513,
@@ -1193,5 +1208,118 @@ def test_partition_chromosome_survives_backward_jump_past_chunk_boundary(
         window_size=5,
         ne=17469.0,
         cutoff=1.5e-8,
+        allow_nonmonotonic_map=True,
     )
     assert output_path.exists()
+    assert "not monotonically non-decreasing" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("bad_cm", ["nan", "inf", "-inf"])
+def test_partition_chromosome_rejects_nonfinite_gpos_even_with_allow_nonmonotonic_map(
+    tmp_path: Path,
+    bad_cm: str,
+) -> None:
+    map_path = tmp_path / "nonfinite_map.gz"
+    with gzip.open(map_path, "wt") as f:
+        f.write("chr1 100 0.0\n")
+        f.write(f"chr1 200 {bad_cm}\n")
+        f.write("chr1 300 0.2\n")
+
+    output_path = tmp_path / "partitions.txt"
+    with pytest.raises(ValueError, match="non-finite"):
+        partition_chromosome(
+            genetic_map_path=map_path,
+            n_individuals=4,
+            output_path=output_path,
+            window_size=2,
+            allow_nonmonotonic_map=True,
+        )
+    assert not output_path.exists()
+
+
+def test_calc_covariance_rejects_nonmonotonic_map_by_default_and_allows_opt_in(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """calc_covariance must fail by default on backward cM jumps (preventing
+    exp(-4*Ne*df/(2*n)) overflow) and only proceed when opted in."""
+    vcf_path = tmp_path / "panel.vcf"
+    vcf_path.write_text(
+        "\n".join(
+            [
+                *_VCF_HEADER,
+                "1\t100\trs1\tA\tG\t.\tPASS\t.\tGT\t0|1\t0|0",
+                "1\t200\trs2\tA\tG\t.\tPASS\t.\tGT\t0|1\t0|1",
+                "1\t300\trs3\tA\tG\t.\tPASS\t.\tGT\t1|1\t0|1",
+            ]
+        )
+        + "\n"
+    )
+    inds_path = tmp_path / "inds.txt"
+    _write_individuals(inds_path)
+
+    map_path = tmp_path / "nonmonotonic.map.gz"
+    with gzip.open(map_path, "wt") as f:
+        f.write("1 100 0.5\n")
+        f.write("1 200 1.0\n")
+        f.write("1 300 0.2\n")
+
+    out_path = tmp_path / "cov.h5"
+    with pytest.raises(
+        ValueError, match="not monotonically non-decreasing"
+    ) as exc_info:
+        calc_covariance(
+            vcf_path=vcf_path,
+            region=None,
+            genetic_map_path=map_path,
+            individuals_path=inds_path,
+            output_path=out_path,
+        )
+    assert "--allow-nonmonotonic-map" in str(exc_info.value)
+    assert not out_path.exists()
+
+    calc_covariance(
+        vcf_path=vcf_path,
+        region=None,
+        genetic_map_path=map_path,
+        individuals_path=inds_path,
+        output_path=out_path,
+        allow_nonmonotonic_map=True,
+    )
+    assert out_path.exists()
+    assert "not monotonically non-decreasing" in capsys.readouterr().err
+
+
+def test_calc_covariance_rejects_nonfinite_gpos_even_with_allow_nonmonotonic_map(
+    tmp_path: Path,
+) -> None:
+    vcf_path = tmp_path / "panel.vcf"
+    vcf_path.write_text(
+        "\n".join(
+            [
+                *_VCF_HEADER,
+                "1\t100\trs1\tA\tG\t.\tPASS\t.\tGT\t0|1\t0|0",
+                "1\t200\trs2\tA\tG\t.\tPASS\t.\tGT\t0|1\t0|1",
+            ]
+        )
+        + "\n"
+    )
+    inds_path = tmp_path / "inds.txt"
+    _write_individuals(inds_path)
+
+    map_path = tmp_path / "nan.map.gz"
+    with gzip.open(map_path, "wt") as f:
+        f.write("1 100 0.1\n")
+        f.write("1 200 nan\n")
+
+    out_path = tmp_path / "cov.h5"
+    with pytest.raises(ValueError, match="non-finite"):
+        calc_covariance(
+            vcf_path=vcf_path,
+            region=None,
+            genetic_map_path=map_path,
+            individuals_path=inds_path,
+            output_path=out_path,
+            allow_nonmonotonic_map=True,
+        )
+    assert not out_path.exists()

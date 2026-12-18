@@ -87,6 +87,16 @@ details and measurements for each optimization are in
     0 bp offset, `bp_jaccard=1.0`). On the toy chr2 function benchmark,
     `matrix_to_vector` went from 21.6 ms to 10.6 ms (2.04x) and `find_minima`
     from 94.7 ms to 57.1 ms (1.66x), with all exactness checks passing.
+  - Genome-wide BioHPC cluster replication: across all 66 `ldetect_original`
+    runs (AFR/ASN/EUR chr1–22), the v2 owned-only HDF5 cache totals
+    **424.08 GB** vs historical v1 **876.43 GB** (**-51.6%**), with peak
+    single-run RSS 1,165.7 MiB (`EUR chr2`) and all 66 published-BED metrics
+    matching the 2026-07-03 baseline to 4 decimal places (EUR 22/22
+    byte-identical vs v0.5.3). Across all 4 primary `MacDonald2022` tracks
+    (88 runs), the v2 cache totals **273.58 GB** (peak RSS 862.9 MiB). The
+    `oaconvolve` vs direct convolution audit passed with **0 / 242**
+    mismatches across all 66 `ldetect_original` (`symmetric`) and 176
+    `MacDonald2022` (`scipy-periodic`) runs.
 - `--generate-ld-neighborhood-plot`: the r² sampler is vectorized (bottom-k
   sampling with NumPy instead of a per-value Python reservoir loop), each
   boundary reads only the covariance rows inside its window, and r² is
@@ -112,6 +122,16 @@ details and measurements for each optimization are in
   process.
 
 ### Changed
+- Non-monotonic and non-finite genetic maps now raise `ValueError` (exit code 1
+  in the CLI) by default in `partition-chromosome`, `calc-covariance`, and
+  `run`. Negative genetic distances cause the Wen/Stephens shrinkage exponent
+  `exp(-4*Ne*df/(2*n))` to exceed 1 or overflow float64. Non-finite cM values
+  are always rejected; backward cM jumps can only be bypassed by passing
+  `--allow-nonmonotonic-map` (which emits a warning and keeps the legacy
+  non-monotonic guards for reproducing buggy legacy maps such as MacDonald
+  et al. 2022 published pyrho tracks). `examples/MacDonald2022/Snakefile`
+  passes `--allow-nonmonotonic-map` only for its legacy `published` /
+  `macdonald_style` pyrho tracks.
 - The fused-vector path now applies only with the default `--matrix-backend
   array`. `--matrix-backend legacy` previously was silently ignored whenever
   every partition was freshly computed.
@@ -134,6 +154,10 @@ details and measurements for each optimization are in
   `filter_vcf` inflate error.
 
 ### Added
+- `--allow-nonmonotonic-map` opt-in flag on `ldetect run`,
+  `ldetect partition-chromosome`, and `ldetect calc-covariance` (and
+  `allow_nonmonotonic_map=True` on `partition_chromosome` / `calc_covariance`)
+  for reproducing legacy runs on non-monotonic genetic maps.
 - `--covariance-compression lz4` option on `ldetect run` and
   `ldetect calc-covariance` for faster decompression on temporary caches.
 - `examples/ldetect_example/scripts/benchmark_legacy_covariance.py` times

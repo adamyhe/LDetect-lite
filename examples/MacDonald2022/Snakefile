@@ -140,6 +140,15 @@ def block_set_maf_filter(block_set):
     return config["block_sets"][block_set].get("maf_filter", "nref")
 
 
+def block_set_allow_nonmonotonic_map(block_set):
+    """Return True only for the legacy buggy pyrho map tracks that reproduce
+    MacDonald's interpolate_pyhro.R non-monotonicity bug."""
+    block_config = config["block_sets"][block_set]
+    return block_config["map_source"] == "pyrho" and block_config.get(
+        "pyrho_interpolation", "corrected"
+    ) in ("published", "macdonald_style")
+
+
 def block_set_filtered_vcf(wc):
     if block_set_maf_filter(wc.block_set) == "minor":
         return str(FILT_DIR / "minor" / f"chr{wc.chrom}.gt.bcf")
@@ -279,6 +288,7 @@ def ldetect_run_params_for(block_set):
     # `symmetric` instead.
     return {
         "all_breakpoint_subsets": True,
+        "allow_nonmonotonic_map": block_set_allow_nonmonotonic_map(block_set),
         "cov_cutoff": config["cov_cutoff"],
         "filter_convolution": "scipy_ndimage_convolve1d",
         "filter_window": block_set_filter_window(block_set),
@@ -877,6 +887,11 @@ rule run_ldetect:
         filter_window=lambda wc: block_set_filter_window(wc.block_set),
         filter_workers=config.get("filter_workers", 1),
         ld_neighborhood_window_bp=config.get("ld_neighborhood_window_bp", 500_000),
+        allow_nonmonotonic_map_flag=lambda wc: (
+            "--allow-nonmonotonic-map"
+            if block_set_allow_nonmonotonic_map(wc.block_set)
+            else ""
+        ),
     shell:
         """
         mkdir -p {params.log_dir}
@@ -900,6 +915,7 @@ rule run_ldetect:
             --workers {params.workers} \
             --generate-ld-neighborhood-plot \
             --ld-neighborhood-window-bp {params.ld_neighborhood_window_bp} \
+            {params.allow_nonmonotonic_map_flag} \
             > {log.run} 2>&1
         """
 

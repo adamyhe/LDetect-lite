@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from ldetect_lite._cli.cmd_run import (
     _breakpoint_subsets_for_run,
@@ -200,3 +202,43 @@ def test_delete_covariance_cache_noop_when_missing(tmp_path: Path) -> None:
     missing = tmp_path / "does-not-exist"
     _delete_covariance_cache(missing)  # must not raise
     assert not missing.exists()
+
+
+def test_allow_nonmonotonic_map_defaults_to_false_and_flag_sets_true() -> None:
+    assert _parse_run_args([]).allow_nonmonotonic_map is False
+    assert _parse_run_args(["--allow-nonmonotonic-map"]).allow_nonmonotonic_map is True
+
+
+def test_run_returns_exit_code_1_on_nonmonotonic_map_without_opt_in(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    map_path = tmp_path / "nonmono.map.gz"
+    with gzip.open(map_path, "wt") as f:
+        f.write("chr1 100 0.5\n")
+        f.write("chr1 200 1.0\n")
+        f.write("chr1 300 0.2\n")
+    inds_path = tmp_path / "inds.txt"
+    inds_path.write_text("sample_a\nsample_b\n")
+    out_dir = tmp_path / "out"
+
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers()
+    register(subparsers)
+    args = parser.parse_args(
+        [
+            "run",
+            "--genetic-map",
+            str(map_path),
+            "--reference-panel",
+            str(tmp_path / "unused.vcf.gz"),
+            "--individuals",
+            str(inds_path),
+            "--chromosome",
+            "chr1",
+            "--output-dir",
+            str(out_dir),
+        ]
+    )
+    assert args.func(args) == 1
+    assert "--allow-nonmonotonic-map" in capsys.readouterr().err

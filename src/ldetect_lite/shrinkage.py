@@ -832,19 +832,24 @@ def _build_covariance_inputs(
     ne: float,
     n_ind: int,
     cutoff: float,
+    *,
+    allow_nonmonotonic_map: bool = False,
 ) -> _CovarianceInputs:
     """Convert parsed haplotypes into arrays shared by all pair kernels."""
+    pos_arr = np.array(panel.positions, dtype=np.int32)
     gpos_arr = np.array(
         [pos2gpos[p] for p in panel.positions], dtype=np.float64
     )  # (n_snps,)
-    hap_sums = panel.hap_sums
-    assume_monotonic_gpos = bool(
-        gpos_arr.size <= 1 or np.all(np.diff(gpos_arr) >= 0.0)
+    assume_monotonic_gpos = _validate_genetic_map_monotonicity(
+        pos_arr,
+        gpos_arr,
+        allow_nonmonotonic_map=allow_nonmonotonic_map,
+        context="calc_covariance",
     )
+    hap_sums = panel.hap_sums
     j_stop_by_i = _genetic_stop_bounds_impl(
         gpos_arr, ne, float(n_ind), cutoff, assume_monotonic_gpos
     )
-    pos_arr = np.array(panel.positions, dtype=np.int32)
     assume_sorted_unique_rows = bool(
         pos_arr.size <= 1 or np.all(pos_arr[1:] > pos_arr[:-1])
     )
@@ -860,6 +865,66 @@ def _build_covariance_inputs(
     )
 
 
+def _validate_genetic_map_monotonicity(
+    positions: np.ndarray,
+    gpos: np.ndarray,
+    *,
+    allow_nonmonotonic_map: bool,
+    context: str,
+) -> bool:
+    """Validate finite, monotonically non-decreasing genetic positions.
+
+    Returns ``True`` when *gpos* is monotonically non-decreasing and ``False``
+    when backward jumps exist and *allow_nonmonotonic_map* is ``True``.
+    Always raises :class:`ValueError` on non-finite genetic positions, and
+    raises :class:`ValueError` on backward jumps unless
+    *allow_nonmonotonic_map* is explicitly enabled.
+    """
+    if gpos.size == 0:
+        return True
+    nonfinite = np.flatnonzero(~np.isfinite(gpos))
+    if nonfinite.size > 0:
+        idx = int(nonfinite[0])
+        pos_val = int(positions[idx]) if idx < positions.size else idx
+        raise ValueError(
+            f"{context}: genetic map contains {int(nonfinite.size)} non-finite "
+            f"cM value(s) (first at physical position {pos_val}: {gpos[idx]!r})."
+        )
+    if gpos.size <= 1:
+        return True
+    diffs = np.diff(gpos)
+    bad = np.flatnonzero(diffs < 0.0)
+    if bad.size == 0:
+        return True
+    first = int(bad[0])
+    worst = float(diffs[bad].min())
+    p0 = int(positions[first])
+    p1 = int(positions[first + 1])
+    g0 = float(gpos[first])
+    g1 = float(gpos[first + 1])
+    if not allow_nonmonotonic_map:
+        raise ValueError(
+            f"{context}: genetic map is not monotonically non-decreasing "
+            f"({int(bad.size)} backward jump(s); first at {p0} -> {p1}: "
+            f"{g0:.6g} -> {g1:.6g} cM, worst jump {worst:.6g} cM). "
+            "Negative genetic distances cause Wen/Stephens shrinkage LD "
+            "exponents exp(-4*Ne*df/(2*n)) to grow >1 or overflow float64. "
+            "Fix the genetic map (e.g. re-interpolate with "
+            "`ldetect interpolate-maps --mode hapmap` or `--mode interval`), "
+            "or pass --allow-nonmonotonic-map to opt in to legacy "
+            "non-monotonic behavior."
+        )
+    print(
+        f"Warning ({context}): genetic map is not monotonically non-decreasing "
+        f"({int(bad.size)} backward jump(s); first at {p0} -> {p1}: "
+        f"{g0:.6g} -> {g1:.6g} cM, worst jump {worst:.6g} cM); "
+        "continuing with legacy non-monotonic handling because "
+        "--allow-nonmonotonic-map was set.",
+        file=sys.stderr,
+    )
+    return False
+
+
 # ---------------------------------------------------------------------------
 # Chromosome partitioning  (was P00_00_partition_chromosome.py)
 # ---------------------------------------------------------------------------
@@ -872,6 +937,7 @@ def partition_chromosome(
     window_size: int = 5000,
     ne: float = 11418.0,
     cutoff: float = 1.5e-8,
+    allow_nonmonotonic_map: bool = False,
 ) -> None:
     """Split a chromosome into overlapping windows using a genetic map.
 
@@ -888,12 +954,28 @@ def partition_chromosome(
         window_size: Target number of SNPs per partition window.
         ne: Effective population size.
         cutoff: Minimum recombination fraction threshold for window extension.
+        allow_nonmonotonic_map: If *False* (default), raise :class:`ValueError`
+            when genetic positions decrease along the chromosome. Pass *True*
+            only to reproduce legacy runs on buggy non-monotonic maps.
     """
     with gzip.open(genetic_map_path, "rt") as f:
         map_cols = np.loadtxt(f, usecols=(1, 2), dtype=np.float64, ndmin=2)
 
-    positions: list[int] = map_cols[:, 0].astype(np.int64).tolist()
-    pos2gpos: dict[int, float] = dict(zip(positions, map_cols[:, 1].tolist()))
+    if map_cols.size:
+        pos_arr = map_cols[:, 0].astype(np.int64)
+        gpos_arr = map_cols[:, 1]
+    else:
+        pos_arr = np.empty(0, dtype=np.int64)
+        gpos_arr = np.empty(0, dtype=np.float64)
+    _validate_genetic_map_monotonicity(
+        pos_arr,
+        gpos_arr,
+        allow_nonmonotonic_map=allow_nonmonotonic_map,
+        context="partition_chromosome",
+    )
+
+    positions: list[int] = pos_arr.tolist()
+    pos2gpos: dict[int, float] = dict(zip(positions, gpos_arr.tolist()))
 
     n_snp = len(positions)
     n_chunks = int(math.floor(n_snp / window_size))
@@ -958,6 +1040,7 @@ def calc_covariance(
     owned_lo_min: int | None = None,
     owned_lo_max: int | None = None,
     owned_lo_min_inclusive: bool = True,
+    allow_nonmonotonic_map: bool = False,
 ) -> None:
     """Calculate the Wen/Stephens shrinkage LD estimate from a VCF/BCF file.
 
@@ -1003,10 +1086,14 @@ def calc_covariance(
             into the single-pass compact-output path; on fallback to the
             two-pass path, the sidecar is marked invalid rather than left
             holding a partial, silently-wrong view of the partition.
+        allow_nonmonotonic_map: If *False* (default), raise :class:`ValueError`
+            when genetic positions decrease along the partition. Pass *True*
+            only to reproduce legacy runs on buggy non-monotonic maps.
 
     Raises:
         ValueError: If any individual in *individuals_path* is not present in
-            the VCF/BCF header.
+            the VCF/BCF header, or if genetic positions are non-finite or
+            non-monotonic (unless *allow_nonmonotonic_map* is ``True``).
     """
     from ldetect_lite._util.logging import log_debug
     from ldetect_lite._util.memory import log_memory_checkpoint
@@ -1048,20 +1135,19 @@ def calc_covariance(
         return
 
     array_start = time.perf_counter()
-    inputs = _build_covariance_inputs(panel, pos2gpos, ne, n_ind, cutoff)
+    inputs = _build_covariance_inputs(
+        panel,
+        pos2gpos,
+        ne,
+        n_ind,
+        cutoff,
+        allow_nonmonotonic_map=allow_nonmonotonic_map,
+    )
     log_debug(
         "calc_covariance arrays_built "
         f"n_snps={inputs.pos_arr.size} n_haps={panel.n_haps} "
         f"seconds={time.perf_counter() - array_start:.3f}"
     )
-    if not inputs.assume_monotonic_gpos:
-        print(
-            "Warning: genetic map is not monotonically non-decreasing; "
-            "using the slower per-row genetic-distance scan that matches "
-            "legacy's behavior on such maps instead of the fast two-pointer "
-            "path, which silently assumes monotonicity",
-            file=sys.stderr,
-        )
     if profile is not None:
         profile["array_seconds"] = time.perf_counter() - array_start
     log_memory_checkpoint("calc_covariance_arrays_built", debug=True)

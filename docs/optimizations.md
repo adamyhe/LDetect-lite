@@ -596,7 +596,7 @@ A comprehensive optimization pass across Steps 2–5 on `main`:
 - **Shared worker pool across Steps 2–5:** `ldetect run` creates a single `ProcessPoolExecutor` and passes it through Step 2 covariance, Step 3 fragment recomputation, Step 4 streaming metrics and local search, and Step 5 LD-neighborhood sampling instead of spawning up to 5 separate worker pools per chromosome.
 - **Step 3 & Step 5:** Fused Numba `_accumulate_vector_chunk` (two-pointer `lo`, same-grid fast path) and streaming `CovarianceSidecarAccumulator.configure_streaming()`; multi-worker boundary sampling in `chromosome_separation_samples`, dense `_PositionIndex` lookups in `r2_with_mask`, and geometric-skip sampling in `BottomKSampler` once full.
 
-**Exactness:** On 1000G EUR chr21, the breakpoint JSON and BED are **byte-identical** to `4d4dde5` (for both `zstd` and `lz4`, fused and `--no-fused-vector`) and reproduce the published Berisa & Pickrell EUR chr21 blocks exactly (24/24 blocks, 0 bp offset, `bp_jaccard=1.0`). With owned-only Step 2, all 233,282 vector positions match identically; 142/233,282 loci near partition midpoints gain ~`1e-10`–`7.9e-8` (`max_rel_diff = 1.08e-8`) because owned-only partitions no longer drop long-range tail pairs whose SNP-index midpoint crosses `(end + next_start) // 2`. All toy chr2 exactness checks pass (`max_abs_diff = 2.78e-17` covariance, `5.68e-14` vector, exact breakpoints and BED).
+**Exactness:** On 1000G EUR chr21, the breakpoint JSON and BED are **byte-identical** to `4d4dde5` (for both `zstd` and `lz4`, fused and `--no-fused-vector`) and reproduce the published Berisa & Pickrell EUR chr21 blocks exactly (24/24 blocks, 0 bp offset, `bp_jaccard=1.0`). With per-center owner bounds (`_build_owned_center_bounds`, `FRAGMENT_FORMAT_VERSION = 2`), owned-only Step 2 vectors match non-owned vectors with no cross-partition spillover (including across centromeres such as EUR chr6). All toy chr2 exactness checks pass (`max_abs_diff = 2.78e-17` covariance, `5.68e-14` vector, exact breakpoints and BED). On extreme non-monotonic legacy maps (opted in via `--allow-nonmonotonic-map`), `_is_oaconvolve_safe` falls back to exact direct convolution whenever dynamic range or non-finite values would risk FFT spectral leakage, and `LocalSearch._search_array` guards catastrophic cancellation on extreme sums.
 
 **Measured impact** (16-core local workstation, A/B against `4d4dde5` on the same GT-only BCF, EUR chr21 `--workers 4 --generate-ld-neighborhood-plot`):
 
@@ -610,6 +610,14 @@ A comprehensive optimization pass across Steps 2–5 on `main`:
 
 On the toy chr2 function benchmark (`benchmark_functions.py`, median of 5 repeats): `matrix_to_vector` 21.6 ms -> 10.6 ms (2.04x), `find_minima` 94.7 ms -> 57.1 ms (1.66x).
 
-**CLI:** added `--covariance-compression lz4` on `ldetect run` and `ldetect calc-covariance` (default remains `zstd`, now at level 1).
+**Genome-wide cluster replication** (BioHPC SLURM compute nodes, default `zstd` level 1):
+
+| Suite | Runs | Total v2 HDF5 cache | Sum wall / Sum CPU | Peak single-run RSS | Reproduction / Exactness |
+|---|---:|---:|---:|---:|---|
+| `ldetect_original` (AFR/ASN/EUR chr1–22) | 66 | **424.08 GB** (-51.6% vs v1 876.43 GB) | 11,561 s / 7.02 h | 1,165.7 MiB (`EUR chr2`) | All 66 match 2026-07-03 published-BED baseline to 4 dp; EUR 22/22 byte-identical vs v0.5.3 |
+| `MacDonald2022` (4 primary tracks chr1–22) | 88 | **273.58 GB** | 12,607 s / 12.12 h | 862.9 MiB (`pyrho_AFR chr2`) | `EUR` exact (1.000/0.999/1.000); all 6 sentinels match `4d4dde5` |
+| `oaconvolve` vs direct audit | 242 | — | — | — | **0 / 242** mismatches (66 `symmetric` + 176 `scipy-periodic`) |
+
+**CLI:** added `--covariance-compression lz4` on `ldetect run` and `ldetect calc-covariance` (default remains `zstd`, now at level 1), and `--allow-nonmonotonic-map` on `ldetect run`, `ldetect partition-chromosome`, and `ldetect calc-covariance` (non-monotonic maps now fail fast by default).
 
 ---
