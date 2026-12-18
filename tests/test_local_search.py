@@ -1051,3 +1051,44 @@ def test_run_hdf5_local_search_batch_matches_single_breakpoint(
         if got_m is not None and ref_m is not None:
             assert float(got_m["sum"]) == float(ref_m["sum"])
             assert float(got_m["N_zero"]) == float(ref_m["N_zero"])
+
+
+def test_search_array_rejects_catastrophic_cancellation_negative_and_nan(
+    tmp_path: Path,
+) -> None:
+    """Catastrophic float64 cancellation across extreme non-monotonic spikes
+    (e.g. 1e237 - 1e237 -> -1e221, or inf - inf -> NaN) must not beat a real
+    positive minimum."""
+    store = CovarianceStore(root=tmp_path)
+    loci = np.array([100, 200, 300, 400, 500, 600, 700, 800], dtype=np.int64)
+    # Initial breakpoint at 500 (idx 4), right minimum at 600 (idx 5, sum drops
+    # from 100 to 50). Left scan crosses a huge spike at idx 2-3 that leaves a
+    # -1e221 residual at idx 1 (pos 200).
+    for spike_hi, spike_lo in ((1e237, 1e237 + 1e221), (np.inf, np.inf)):
+        ls = LocalSearch.__new__(LocalSearch)
+        ls.breakpoints = [500]
+        ls.initial_breakpoint_index = 0
+        ls.snp_bottom = 100
+        ls.snp_top = 800
+        ls.snp_first = 100
+        ls.snp_last = 800
+        ls.total_sum = 100.0
+        ls.total_n = 1000.0
+        ls.use_decimal = False
+        ls.store = store
+        ls._array_loci = loci
+        sum_vert = np.zeros(len(loci), dtype=np.float64)
+        sum_horiz = np.zeros(len(loci), dtype=np.float64)
+        # Right move to idx 5 (600): -sum_horiz[5] + sum_vert[5] = -50 -> sum=50
+        sum_horiz[5] = 50.0
+        # Left move across idx 3 (400) -> idx 2 (300): +spike_hi then -spike_lo
+        sum_horiz[3] = spike_hi
+        sum_vert[2] = spike_lo
+        ls._array_sum_vert = sum_vert
+        ls._array_sum_horiz = sum_horiz
+
+        bp, details = ls._search_array()
+        assert bp == 600
+        assert details is not None
+        assert float(details["sum"]) == pytest.approx(50.0)
+

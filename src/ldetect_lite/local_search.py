@@ -2117,6 +2117,17 @@ class LocalSearch:
         }
         min_distance_right = 0
 
+        scale_ref = max(abs(float(self.total_sum)), 1.0)
+        extreme_sums = False
+        if sum_vert.size:
+            max_v = float(np.max(np.abs(sum_vert)))
+            max_h = float(np.max(np.abs(sum_horiz)))
+            extreme_sums = (
+                (not np.isfinite(max_v))
+                or (not np.isfinite(max_h))
+                or max(max_v, max_h) > 1e10 * scale_ref
+            )
+
         right_stop = int(np.searchsorted(loci, self.snp_last, side="right"))
         if bp_ind + 1 < right_stop:
             right_idx = np.arange(bp_ind + 1, right_stop, dtype=np.int64)
@@ -2126,7 +2137,11 @@ class LocalSearch:
             )
             sums = self.total_sum + sum_delta
             ns = self.total_n + n_delta
-            valid = ns > 0
+            valid = (ns > 0) & np.isfinite(sums)
+            if extreme_sums:
+                # Reject catastrophic float64 cancellation residuals (e.g.
+                # -1e221 after crossing a 1e237 non-monotonic genetic-map spike).
+                valid &= sums >= 0.0
             if np.any(valid):
                 valid_metrics = sums[valid] / ns[valid]
                 best_valid = int(np.argmin(valid_metrics))
@@ -2154,7 +2169,9 @@ class LocalSearch:
             )
             sums = self.total_sum + sum_delta
             ns = self.total_n + n_delta
-            valid = ns > 0
+            valid = (ns > 0) & np.isfinite(sums)
+            if extreme_sums:
+                valid &= sums >= 0.0
             metrics = np.empty_like(sums)
             metrics[valid] = sums[valid] / ns[valid]
             for pos, metric, curr_sum, curr_n, is_valid in zip(
