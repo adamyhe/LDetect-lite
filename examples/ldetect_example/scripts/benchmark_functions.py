@@ -198,11 +198,14 @@ def main() -> None:
 
 
 def require_inputs(cfg: Config) -> None:
+    index_candidates = (
+        Path(str(cfg.reference_panel) + ".tbi"),
+        Path(str(cfg.reference_panel) + ".csi"),
+    )
     missing = [
         path
         for path in (
             cfg.reference_panel,
-            Path(str(cfg.reference_panel) + ".tbi"),
             cfg.genetic_map,
             cfg.individuals,
             cfg.partitions,
@@ -213,6 +216,13 @@ def require_inputs(cfg: Config) -> None:
         )
         if not path.exists()
     ]
+    if not any(path.exists() for path in index_candidates):
+        expected = (
+            index_candidates[1]
+            if cfg.reference_panel.suffix == ".bcf"
+            else index_candidates[0]
+        )
+        missing.append(expected)
     if missing:
         lines = "\n".join(f"  {path}" for path in missing)
         raise SystemExit(
