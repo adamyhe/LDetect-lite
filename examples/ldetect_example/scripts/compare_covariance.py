@@ -51,9 +51,15 @@ def read_hdf5(path: Path) -> dict[str, np.ndarray]:
     import hdf5plugin  # noqa: F401
 
     with h5py.File(path, "r") as h5:
+        if "covariance/lo" in h5:
+            lo = np.asarray(h5["covariance/lo"][:], dtype=np.int64)
+        else:
+            lo_values = np.asarray(h5["index/lo_values"][:], dtype=np.int64)
+            lo_offsets = np.asarray(h5["index/lo_offsets"][:], dtype=np.int64)
+            lo = np.repeat(lo_values, np.diff(lo_offsets))
         return canonicalize(
             {
-                "lo": np.asarray(h5["covariance/lo"][:], dtype=np.int64),
+                "lo": lo,
                 "hi": np.asarray(h5["covariance/hi"][:], dtype=np.int64),
                 "i_gpos": np.asarray(h5["metadata/i_gpos"][:], dtype=np.float64),
                 "j_gpos": np.asarray(h5["metadata/j_gpos"][:], dtype=np.float64),
